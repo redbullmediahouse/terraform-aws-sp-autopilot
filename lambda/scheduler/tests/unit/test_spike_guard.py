@@ -33,8 +33,8 @@ def test_check_usage_spike_zero_baseline():
         short_term_avgs={"compute": 1.0},
         threshold_percent=20,
     )
-    assert result["compute"]["flagged"] is False
-    assert result["compute"]["change_percent"] == 0.0
+    assert result["compute"]["flagged"] is True
+    assert result["compute"]["change_percent"] == float("inf")
 
 
 def test_check_usage_spike_missing_short_term():

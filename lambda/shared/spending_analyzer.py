@@ -25,6 +25,22 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def _get_paginated_savings_coverage(
+    ce_client: CostExplorerClient,
+    params: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """Fetch every Cost Explorer coverage page for a request."""
+    items: list[dict[str, Any]] = []
+    request_params = dict(params)
+    while True:
+        response = ce_client.get_savings_plans_coverage(**request_params)
+        items.extend(response.get("SavingsPlansCoverages", []))
+        next_token = response.get("NextToken")
+        if not next_token:
+            return items
+        request_params["NextToken"] = next_token
+
+
 # Service name constants for Savings Plans type mapping
 # These are the actual SERVICE dimension values returned by AWS Cost Explorer API
 #
@@ -319,8 +335,7 @@ class SpendingAnalyzer:
                 "Granularity": "DAILY",
                 "Filter": {"Dimensions": {"Key": "SERVICE", "Values": service_list}},
             }
-            response = self.ce_client.get_savings_plans_coverage(**params)
-            coverages = response.get("SavingsPlansCoverages", [])
+            coverages = _get_paginated_savings_coverage(self.ce_client, params)
             self._tag_coverage_items(coverages, sp_type)
             all_coverages.extend(coverages)
 
@@ -392,16 +407,15 @@ class SpendingAnalyzer:
                     "Filter": {"Dimensions": {"Key": "SERVICE", "Values": service_list}},
                 }
 
-                response = self.ce_client.get_savings_plans_coverage(**params)
                 add_response(
                     api="get_savings_plans_coverage",
                     params=params,
-                    response=response,
+                    response={"SavingsPlansCoverages": coverages},
                     sp_type=sp_type,
                     context="_fetch_coverage_data",
                 )
 
-                coverages = response.get("SavingsPlansCoverages", [])
+                coverages = _get_paginated_savings_coverage(self.ce_client, params)
                 self._tag_coverage_items(coverages, sp_type)
                 all_coverages.extend(coverages)
 
@@ -471,8 +485,7 @@ class SpendingAnalyzer:
                 "GroupBy": [{"Type": "DIMENSION", "Key": "SERVICE"}],
             }
 
-            response = self.ce_client.get_savings_plans_coverage(**params)
-            coverages = response.get("SavingsPlansCoverages", [])
+            coverages = _get_paginated_savings_coverage(self.ce_client, params)
 
             # Collect all unique services from the response
             discovered_services = set()

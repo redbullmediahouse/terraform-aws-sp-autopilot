@@ -56,8 +56,6 @@ resource "aws_iam_role_policy" "scheduler_cost_explorer" {
     Statement = [{
       Effect = "Allow"
       Action = [
-        "ce:GetSavingsPlansPurchaseRecommendation",
-        "ce:GetSavingsPlansUtilization",
         "ce:GetSavingsPlansCoverage"
       ]
       Resource = "*"
@@ -253,16 +251,27 @@ resource "aws_iam_role_policy" "purchaser_savingsplans" {
 
   policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [{
-      Effect = "Allow"
-      Action = [
-        "savingsplans:DescribeSavingsPlans",
-        "savingsplans:DescribeSavingsPlansOfferings",
-        "savingsplans:CreateSavingsPlan",
-        "savingsplans:TagResource"
-      ]
-      Resource = "*"
-    }]
+    Statement = [
+      {
+        Effect = "Allow"
+        Action = [
+          "savingsplans:DescribeSavingsPlans",
+          "savingsplans:CreateSavingsPlan",
+          "savingsplans:TagResource"
+        ]
+        Resource = "*"
+      },
+      {
+        Effect   = "Allow"
+        Action   = "iam:CreateServiceLinkedRole"
+        Resource = "arn:aws:iam::*:role/aws-service-role/savingsplans.amazonaws.com/AWSServiceRoleForSavingsPlans"
+        Condition = {
+          StringEquals = {
+            "iam:AWSServiceName" = "savingsplans.amazonaws.com"
+          }
+        }
+      }
+    ]
   })
 }
 

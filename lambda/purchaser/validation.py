@@ -5,6 +5,7 @@ This module provides schema validation and type enforcement for purchase intent
 messages to ensure data integrity before attempting to purchase Savings Plans.
 """
 
+import math
 from typing import Any
 
 from shared import constants
@@ -95,11 +96,15 @@ def _validate_field_types(purchase_intent: dict[str, Any]) -> None:
     # Validate commitment is numeric (can be string or number)
     commitment = purchase_intent.get("commitment")
     try:
-        float(commitment)
+        commitment_value = float(commitment)
     except Exception:
         # Catches TypeError, ValueError from float conversion
         raise ValueError(
             f"Field 'commitment' must be numeric, got {type(commitment).__name__}: {commitment}"
+        )
+    if not math.isfinite(commitment_value) or commitment_value <= 0:
+        raise ValueError(
+            f"Field 'commitment' must be a finite positive number, got: {commitment}"
         )
 
     # Validate term_seconds is an integer
@@ -139,9 +144,13 @@ def _validate_field_types(purchase_intent: dict[str, Any]) -> None:
         upfront_amount = purchase_intent.get("upfront_amount")
         if upfront_amount is not None:
             try:
-                float(upfront_amount)
+                upfront_value = float(upfront_amount)
             except Exception:
                 # Catches TypeError, ValueError from float conversion
                 raise ValueError(
                     f"Field 'upfront_amount' must be numeric or None, got {type(upfront_amount).__name__}: {upfront_amount}"
+                )
+            if not math.isfinite(upfront_value) or upfront_value < 0:
+                raise ValueError(
+                    f"Field 'upfront_amount' must be finite and non-negative, got: {upfront_amount}"
                 )

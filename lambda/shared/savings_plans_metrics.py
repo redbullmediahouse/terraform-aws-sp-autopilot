@@ -123,7 +123,10 @@ def get_recent_purchase_sp_types(
         return set()
 
     cutoff = datetime.now(UTC) - timedelta(days=cooldown_days)
-    plans = get_active_savings_plans(savingsplans_client)
+    plans = get_active_savings_plans(
+        savingsplans_client,
+        states=["active", "payment-pending", "queued"],
+    )
     recent_types: set[str] = set()
 
     for plan in plans:
@@ -148,6 +151,7 @@ def get_recent_purchase_sp_types(
 
 def get_active_savings_plans(
     savingsplans_client: SavingsPlansClient,
+    states: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     """
     Get all active Savings Plans with details.
@@ -176,18 +180,24 @@ def get_active_savings_plans(
     logger.info("Fetching active Savings Plans")
 
     try:
-        params = {"states": ["active"]}
-        response = savingsplans_client.describe_savings_plans(states=["active"])
-
-        # Capture raw AWS response for debugging
-        add_response(
-            api="describe_savings_plans",
-            params=params,
-            response=response,
-            context="get_active_savings_plans",
-        )
-
-        savings_plans = response.get("savingsPlans", [])
+        requested_states = states or ["active"]
+        savings_plans: list[dict[str, Any]] = []
+        next_token: str | None = None
+        while True:
+            params: dict[str, Any] = {"states": requested_states}
+            if next_token:
+                params["nextToken"] = next_token
+            response = savingsplans_client.describe_savings_plans(**params)
+            add_response(
+                api="describe_savings_plans",
+                params=params,
+                response=response,
+                context="get_active_savings_plans",
+            )
+            savings_plans.extend(response.get("savingsPlans", []))
+            next_token = response.get("nextToken")
+            if not next_token:
+                break
         logger.info(f"Found {len(savings_plans)} active Savings Plans")
 
         plans_data = []

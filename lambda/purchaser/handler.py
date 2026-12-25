@@ -125,9 +125,31 @@ def _receive_messages(
 ) -> list[dict[str, Any]]:
     logger.info(f"Receiving messages from queue: {queue_url}")
     try:
-        messages = QueueAdapter(sqs_client=sqs_client, queue_url=queue_url).receive_messages(
-            max_messages=max_messages
-        )
+        adapter = QueueAdapter(sqs_client=sqs_client, queue_url=queue_url)
+        messages: list[dict[str, Any]] = []
+        seen_message_ids: set[str] = set()
+        while True:
+            batch = adapter.receive_messages(max_messages=max_messages, wait_time_seconds=2)
+            if not batch:
+                break
+            new_messages = [
+                message
+                for message in batch
+                if (
+                    message.get("MessageId")
+                    or message.get("ReceiptHandle")
+                    or str(message)
+                ) not in seen_message_ids
+            ]
+            if not new_messages:
+                break
+            for message in new_messages:
+                seen_message_ids.add(
+                    message.get("MessageId")
+                    or message.get("ReceiptHandle")
+                    or str(message)
+                )
+            messages.extend(new_messages)
     except ClientError as e:
         logger.error(f"Failed to receive messages: {e!s}")
         raise

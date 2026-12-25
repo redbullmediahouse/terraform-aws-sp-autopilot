@@ -14,7 +14,10 @@ logger = logging.getLogger()
 
 def _get_current_commitments(savingsplans_client: Any) -> dict[str, float]:
     """Get total hourly commitment per SP type from active plans."""
-    plans = get_active_savings_plans(savingsplans_client)
+    plans = get_active_savings_plans(
+        savingsplans_client,
+        states=["active", "payment-pending", "queued"],
+    )
     commitments: dict[str, float] = {}
     for plan in plans:
         key = AWS_TYPE_TO_KEY.get(plan["plan_type"])
