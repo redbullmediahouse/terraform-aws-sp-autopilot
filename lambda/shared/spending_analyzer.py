@@ -15,6 +15,7 @@ from botocore.exceptions import ClientError
 
 from shared import sp_calculations
 from shared.aws_debug import add_response
+from shared.pagination import iter_pages
 
 
 if TYPE_CHECKING:
@@ -319,10 +320,12 @@ class SpendingAnalyzer:
                 "Granularity": "DAILY",
                 "Filter": {"Dimensions": {"Key": "SERVICE", "Values": service_list}},
             }
-            response = self.ce_client.get_savings_plans_coverage(**params)
-            coverages = response.get("SavingsPlansCoverages", [])
-            self._tag_coverage_items(coverages, sp_type)
-            all_coverages.extend(coverages)
+            for response in iter_pages(
+                self.ce_client.get_savings_plans_coverage, params, "NextToken"
+            ):
+                coverages = response.get("SavingsPlansCoverages", [])
+                self._tag_coverage_items(coverages, sp_type)
+                all_coverages.extend(coverages)
 
         return group_coverage_by_sp_type(all_coverages)
 
@@ -351,7 +354,7 @@ class SpendingAnalyzer:
         Fetch Savings Plans coverage data from Cost Explorer at HOURLY granularity.
 
         AWS retains hourly data for 14 days (336 hours).
-        Service filtering keeps each call under the 500-item limit.
+        Service filtering normally keeps each call within one 500-item page.
 
         Args:
             now: Current timestamp
@@ -392,23 +395,25 @@ class SpendingAnalyzer:
                     "Filter": {"Dimensions": {"Key": "SERVICE", "Values": service_list}},
                 }
 
-                response = self.ce_client.get_savings_plans_coverage(**params)
-                add_response(
-                    api="get_savings_plans_coverage",
-                    params=params,
-                    response=response,
-                    sp_type=sp_type,
-                    context="_fetch_coverage_data",
-                )
+                for response in iter_pages(
+                    self.ce_client.get_savings_plans_coverage, params, "NextToken"
+                ):
+                    add_response(
+                        api="get_savings_plans_coverage",
+                        params=params,
+                        response=response,
+                        sp_type=sp_type,
+                        context="_fetch_coverage_data",
+                    )
 
-                coverages = response.get("SavingsPlansCoverages", [])
-                self._tag_coverage_items(coverages, sp_type)
-                all_coverages.extend(coverages)
+                    coverages = response.get("SavingsPlansCoverages", [])
+                    self._tag_coverage_items(coverages, sp_type)
+                    all_coverages.extend(coverages)
 
-                logger.debug(
-                    f"SP type '{sp_type}': Fetched {len(coverages)} items "
-                    f"(total: {len(all_coverages)})"
-                )
+                    logger.debug(
+                        f"SP type '{sp_type}': Fetched {len(coverages)} items "
+                        f"(total: {len(all_coverages)})"
+                    )
 
         except ClientError as e:
             error_message = e.response.get("Error", {}).get("Message", "")
@@ -441,7 +446,7 @@ class SpendingAnalyzer:
         then compares against our predefined service constants. This helps detect when AWS
         adds new services that support Savings Plans.
 
-        Uses 1-day period to stay well under the 500-item limit while still discovering
+        Uses 1-day period to keep the response small while still discovering
         all active services.
 
         Args:
@@ -471,15 +476,15 @@ class SpendingAnalyzer:
                 "GroupBy": [{"Type": "DIMENSION", "Key": "SERVICE"}],
             }
 
-            response = self.ce_client.get_savings_plans_coverage(**params)
-            coverages = response.get("SavingsPlansCoverages", [])
-
             # Collect all unique services from the response
             discovered_services = set()
-            for item in coverages:
-                service = item.get("Attributes", {}).get("SERVICE")
-                if service:
-                    discovered_services.add(service)
+            for response in iter_pages(
+                self.ce_client.get_savings_plans_coverage, params, "NextToken"
+            ):
+                for item in response.get("SavingsPlansCoverages", []):
+                    service = item.get("Attributes", {}).get("SERVICE")
+                    if service:
+                        discovered_services.add(service)
 
             # Check against our known services
             all_known_services = set(

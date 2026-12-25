@@ -1029,3 +1029,52 @@ def test_strategy_context_in_email(mock_env_vars, mock_clients):
     assert "Strategy: dynamic+gap_split" in email_body
     assert "Estimated Savings: 34.8%" in email_body
     assert "Coverage: 7.23% -> 100.00% (+92.77%)" in email_body
+
+
+def test_current_coverage_reads_all_coverage_pages(mock_clients):
+    """The latest value per service wins, even if it is on a later page."""
+    from coverage_calc import get_current_coverage
+
+    def item(covered, on_demand):
+        return {
+            "Attributes": {"SERVICE": "AWS Lambda"},
+            "Coverage": {"SpendCoveredBySavingsPlans": covered, "OnDemandCost": on_demand},
+        }
+
+    pages = {
+        None: {"SavingsPlansCoverages": [item("0", "10")], "NextToken": "page-2"},
+        "page-2": {"SavingsPlansCoverages": [item("8", "2")]},
+    }
+    mock_clients["ce"].get_savings_plans_coverage.side_effect = lambda **params: pages[
+        params.get("NextToken")
+    ]
+
+    coverage = get_current_coverage(mock_clients, {"lookback_hours": 48, "renewal_window_days": 7})
+
+    assert coverage["compute"] == pytest.approx(80.0)
+
+
+def test_expiring_plans_reads_all_pages():
+    """A plan that is about to expire is found on any DescribeSavingsPlans page."""
+    from datetime import datetime, timedelta
+
+    from coverage_calc import _get_expiring_plans
+
+    def plan(plan_id, days_left):
+        return {
+            "savingsPlanId": plan_id,
+            "savingsPlanType": "Compute",
+            "commitment": "1.0",
+            "end": (datetime.now(UTC) + timedelta(days=days_left)).isoformat(),
+        }
+
+    pages = {
+        None: {"savingsPlans": [plan("sp-later", 300)], "nextToken": "page-2"},
+        "page-2": {"savingsPlans": [plan("sp-expiring", 3)]},
+    }
+    client = Mock()
+    client.describe_savings_plans.side_effect = lambda **params: pages[params.get("nextToken")]
+
+    expiring = _get_expiring_plans(client, {"renewal_window_days": 7})
+
+    assert [p["savingsPlanId"] for p in expiring] == ["sp-expiring"]

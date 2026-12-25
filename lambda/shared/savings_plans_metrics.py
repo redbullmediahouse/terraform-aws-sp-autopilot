@@ -17,6 +17,7 @@ from botocore.exceptions import ClientError
 from shared import sp_calculations
 from shared.aws_debug import add_response
 from shared.constants import AWS_TYPE_TO_KEY, DIMENSION_SAVINGS_PLANS_TYPE, PLAN_TYPE_TO_API_FILTER
+from shared.pagination import iter_pages
 
 
 if TYPE_CHECKING:
@@ -177,17 +178,17 @@ def get_active_savings_plans(
 
     try:
         params = {"states": ["active"]}
-        response = savingsplans_client.describe_savings_plans(states=["active"])
+        savings_plans: list[Any] = []
+        for response in iter_pages(savingsplans_client.describe_savings_plans, params, "nextToken"):
+            # Capture raw AWS response for debugging
+            add_response(
+                api="describe_savings_plans",
+                params=params,
+                response=response,
+                context="get_active_savings_plans",
+            )
+            savings_plans.extend(response.get("savingsPlans", []))
 
-        # Capture raw AWS response for debugging
-        add_response(
-            api="describe_savings_plans",
-            params=params,
-            response=response,
-            context="get_active_savings_plans",
-        )
-
-        savings_plans = response.get("savingsPlans", [])
         logger.info(f"Found {len(savings_plans)} active Savings Plans")
 
         plans_data = []

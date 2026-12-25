@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any
 from botocore.exceptions import ClientError
 
 from shared import constants
+from shared.pagination import iter_pages
 
 
 if TYPE_CHECKING:
@@ -64,19 +65,24 @@ def _get_ce_coverage(
     """Raw coverage % per SP type from Cost Explorer, grouped by service."""
     logger.info(f"Getting coverage from Cost Explorer for {start_time.date()} to {end_time.date()}")
 
-    response = ce_client.get_savings_plans_coverage(
-        TimePeriod={
+    params = {
+        "TimePeriod": {
             "Start": start_time.strftime("%Y-%m-%dT%H:%M:%SZ"),
             "End": end_time.strftime("%Y-%m-%dT%H:%M:%SZ"),
         },
-        Granularity="HOURLY",
-        GroupBy=[{"Type": "DIMENSION", "Key": "SERVICE"}],
-    )
+        "Granularity": "HOURLY",
+        "GroupBy": [{"Type": "DIMENSION", "Key": "SERVICE"}],
+    }
+    items = [
+        item
+        for page in iter_pages(ce_client.get_savings_plans_coverage, params, "NextToken")
+        for item in page.get("SavingsPlansCoverages", [])
+    ]
 
     # AWS flattens per-service-per-hour entries; iterate back-to-front to
     # capture the latest point for each service.
     service_latest: dict[str, dict[str, float]] = {}
-    for item in reversed(response.get("SavingsPlansCoverages", [])):
+    for item in reversed(items):
         service_name = item.get("Attributes", {}).get("SERVICE", "").lower()
         if service_name in service_latest:
             continue
@@ -124,21 +130,24 @@ def _get_expiring_plans(
     renewal_window_days = config["renewal_window_days"]
     logger.info(f"Getting Savings Plans expiring within {renewal_window_days} days")
 
-    response = savingsplans_client.describe_savings_plans(states=["active"])
+    pages = iter_pages(
+        savingsplans_client.describe_savings_plans, {"states": ["active"]}, "nextToken"
+    )
     threshold = datetime.now(UTC) + timedelta(days=renewal_window_days)
 
     expiring = []
-    for plan in response.get("savingsPlans", []):
-        end_time = datetime.fromisoformat(plan["end"].replace("Z", "+00:00"))
-        if end_time <= threshold:
-            expiring.append(
-                {
-                    "savingsPlanId": plan["savingsPlanId"],
-                    "savingsPlanType": plan["savingsPlanType"],
-                    "commitment": float(plan["commitment"]),
-                    "end": plan["end"],
-                }
-            )
+    for page in pages:
+        for plan in page.get("savingsPlans", []):
+            end_time = datetime.fromisoformat(plan["end"].replace("Z", "+00:00"))
+            if end_time <= threshold:
+                expiring.append(
+                    {
+                        "savingsPlanId": plan["savingsPlanId"],
+                        "savingsPlanType": plan["savingsPlanType"],
+                        "commitment": float(plan["commitment"]),
+                        "end": plan["end"],
+                    }
+                )
 
     logger.info(f"Found {len(expiring)} plans expiring within {renewal_window_days} days")
     return expiring

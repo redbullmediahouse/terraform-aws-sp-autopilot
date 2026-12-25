@@ -193,6 +193,66 @@ def test_get_recent_purchase_sp_types_ignores_old_plan():
     assert get_recent_purchase_sp_types(mock_client, cooldown_days=7) == set()
 
 
+def test_get_active_savings_plans_reads_all_pages():
+    """Plans beyond the first DescribeSavingsPlans page are included."""
+    from shared.savings_plans_metrics import get_active_savings_plans
+
+    pages = {
+        None: {"savingsPlans": [{"savingsPlanId": "sp-1"}], "nextToken": "page-2"},
+        "page-2": {"savingsPlans": [{"savingsPlanId": "sp-2"}], "nextToken": "page-3"},
+        "page-3": {"savingsPlans": [{"savingsPlanId": "sp-3"}]},
+    }
+    mock_client = Mock()
+    mock_client.describe_savings_plans.side_effect = lambda **params: pages[params.get("nextToken")]
+
+    plans = get_active_savings_plans(mock_client)
+
+    assert [p["plan_id"] for p in plans] == ["sp-1", "sp-2", "sp-3"]
+
+
+def test_spending_analyzer_reads_all_coverage_pages():
+    """Hourly, daily and service-discovery coverage calls all follow NextToken."""
+    from shared.spending_analyzer import SpendingAnalyzer
+
+    def item(service, start, on_demand):
+        return {
+            "Attributes": {"SERVICE": service},
+            "TimePeriod": {"Start": start, "End": start},
+            "Coverage": {
+                "SpendCoveredBySavingsPlans": "0",
+                "OnDemandCost": on_demand,
+                "TotalCost": on_demand,
+                "CoveragePercentage": "0",
+            },
+        }
+
+    def get_coverage(**params):
+        if "NextToken" in params:
+            return {"SavingsPlansCoverages": [item("New Service", "2026-01-02T00:00:00Z", "30")]}
+        return {
+            "SavingsPlansCoverages": [item("AWS Lambda", "2026-01-01T00:00:00Z", "10")],
+            "NextToken": "page-2",
+        }
+
+    ce_client = Mock()
+    ce_client.get_savings_plans_coverage.side_effect = get_coverage
+    analyzer = SpendingAnalyzer(Mock(), ce_client)
+    config = {
+        "enable_compute_sp": True,
+        "enable_database_sp": False,
+        "enable_sagemaker_sp": False,
+        "lookback_hours": 48,
+        "lookback_days": 2,
+    }
+
+    hourly = analyzer.analyze_current_spending(config)
+    daily = analyzer.analyze_daily_spending(config)
+
+    assert [p["total"] for p in hourly["compute"]["timeseries"]] == [10.0, 30.0]
+    assert [p["total"] for p in daily["compute"]["timeseries"]] == [10.0, 30.0]
+    assert hourly["_unknown_services"] == ["New Service"]
+
+
 def test_get_recent_purchase_sp_types_zero_cooldown():
     """Test get_recent_purchase_sp_types returns empty set when cooldown is 0 (disabled)."""
     from shared.savings_plans_metrics import get_recent_purchase_sp_types
