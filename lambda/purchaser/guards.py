@@ -1,10 +1,11 @@
-"""Purchase-time guards: cooldown + spike guard.
+"""Purchase-time guards: newest scheduler run + cooldown + spike guard.
 
-Both guards filter queued SQS messages before they're processed:
+The guards filter queued SQS messages before they're processed:
+- Newest run: skip intents of older scheduler runs and extra copies of an intent.
 - Cooldown: skip if a plan of the same SP type was bought within N days.
 - Spike guard: skip if usage dropped since scheduling (the spike was temporary).
 
-Blocked messages are deleted from the queue and a notification is published.
+Blocked messages are deleted from the queue and reported, by a notification or in the summary.
 """
 
 from __future__ import annotations
@@ -14,6 +15,7 @@ import logging
 from typing import TYPE_CHECKING, Any
 
 from botocore.exceptions import ClientError
+from validation import validate_purchase_intent
 
 from shared import constants
 from shared.queue_adapter import QueueAdapter
@@ -24,6 +26,55 @@ if TYPE_CHECKING:
 
 
 logger = logging.getLogger(__name__)
+
+
+def select_current_intents(
+    clients: dict[str, Any],
+    config: dict[str, Any],
+    messages: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Keep one copy of each intent of the newest scheduler run.
+
+    Every scheduler run covers the whole need, so executing the intents of two runs (e.g.
+    overlapping ones) would over-commit. A retried SendMessage can also queue an intent twice,
+    under two message IDs.
+
+    Returns the messages to purchase, the invalid messages, which stay in the queue, and the
+    superseded intents.
+    """
+    unique: dict[str, dict[str, Any]] = {}
+    dropped = []
+    for message in messages:
+        if message["Body"] in unique:
+            dropped.append(message)
+        else:
+            unique[message["Body"]] = message
+    if dropped:
+        logger.warning(f"Dropping {len(dropped)} extra copies of queued intents")
+
+    valid, invalid = [], []
+    for message in unique.values():
+        try:
+            intent = json.loads(message["Body"])
+            validate_purchase_intent(intent)
+            valid.append((message, intent))
+        except ValueError:
+            invalid.append(message)
+
+    # Intents without a run ID were not queued by a current scheduler and count as the oldest.
+    newest_run = max((str(intent.get("run_id") or "") for _, intent in valid), default="")
+    current, superseded = [], []
+    for message, intent in valid:
+        if str(intent.get("run_id") or "") == newest_run:
+            current.append(message)
+        else:
+            dropped.append(message)
+            superseded.append(intent)
+    if superseded:
+        logger.warning(f"Dropping {len(superseded)} intent(s) superseded by run {newest_run}")
+
+    _consume_blocked(clients["sqs"], config["queue_url"], dropped)
+    return current, invalid, superseded
 
 
 def apply_purchase_cooldown(

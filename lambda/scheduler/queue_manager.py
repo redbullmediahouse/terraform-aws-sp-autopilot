@@ -12,6 +12,7 @@ import logging
 # Import queue adapter for local/AWS mode support
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
+from uuid import uuid4
 
 from botocore.exceptions import ClientError
 from offering_resolver import TERM_TO_DURATION, resolve_offering
@@ -87,6 +88,8 @@ def queue_purchase_intents(
     queue_url = config["queue_url"]
     queue_adapter = QueueAdapter(sqs_client=sqs_client, queue_url=queue_url)
     queued_count = 0
+    # Sorts by time: the purchaser only executes the intents of the newest run it finds.
+    run_id = f"{datetime.now(UTC).isoformat(timespec='microseconds')}-{uuid4()}"
 
     for plan in purchase_plans:
         try:
@@ -107,6 +110,7 @@ def queue_purchase_intents(
             # Create purchase intent message in purchaser's expected format
             purchase_intent = {
                 "client_token": client_token,
+                "run_id": run_id,
                 "offering": offering,
                 "sp_type": sp_type,
                 "term_seconds": term_seconds,

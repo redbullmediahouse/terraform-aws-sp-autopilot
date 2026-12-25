@@ -1,11 +1,12 @@
 """Purchaser Lambda entry point.
 
 Orchestrates the purchase pipeline:
-1. Pull queued intents from SQS.
-2. Run guards (spike, cooldown) and drop messages that should not be purchased.
-3. Compute post-guard current coverage (excluding expiring plans).
-4. Execute each remaining purchase and aggregate results.
-5. Send an SNS summary email.
+1. Pull all queued intents from SQS.
+2. Keep one copy of each intent of the newest scheduler run.
+3. Run guards (spike, cooldown) and drop messages that should not be purchased.
+4. Compute post-guard current coverage (excluding expiring plans).
+5. Execute each remaining purchase and aggregate results.
+6. Send an SNS summary email.
 
 Low-level work lives in coverage_calc.py, guards.py, and purchase_execution.py.
 """
@@ -19,11 +20,11 @@ from typing import TYPE_CHECKING, Any
 import boto3
 from botocore.exceptions import ClientError
 from coverage_calc import get_current_coverage
-from guards import apply_purchase_cooldown, apply_spike_guard
+from guards import apply_purchase_cooldown, apply_spike_guard, select_current_intents
 from purchase_execution import process_purchase_messages, send_summary_email
 
 from shared import handler_utils
-from shared.queue_adapter import QueueAdapter
+from shared.queue_adapter import SETTLE_TIMEOUT_SECONDS, QueueAdapter, settle_timeout
 
 
 if TYPE_CHECKING:
@@ -62,23 +63,24 @@ def handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
             error_callback=send_error_email,
         )
 
-        messages = _receive_messages(clients["sqs"], config["queue_url"])
+        messages = _receive_messages(clients["sqs"], config["queue_url"], settle_timeout(context))
         if not messages:
             logger.info("Queue is empty - exiting silently")
             return _ok("No purchases to process", executed=0)
 
         logger.info(f"Found {len(messages)} purchase intents in queue")
+        messages, invalid, superseded = select_current_intents(clients, config, messages)
 
-        if config["spike_guard_enabled"]:
+        if messages and config["spike_guard_enabled"]:
             messages = apply_spike_guard(clients, config, messages)
-            if not messages:
+            if not (messages or invalid or superseded):
                 logger.info("All messages blocked by spike guard - exiting")
                 return _ok("All purchases blocked by spike guard", executed=0)
 
         cooldown_days = config["purchase_cooldown_days"]
-        if cooldown_days > 0:
+        if messages and cooldown_days > 0:
             messages = apply_purchase_cooldown(clients, config, messages, cooldown_days)
-            if not messages:
+            if not (messages or invalid or superseded):
                 logger.info("All messages blocked by purchase cooldown - exiting")
                 return _ok("All purchases blocked by cooldown", executed=0)
 
@@ -89,7 +91,12 @@ def handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
             f"SageMaker: {coverage.get('sagemaker', 0)}%"
         )
 
-        results = process_purchase_messages(clients, config, messages)
+        results = process_purchase_messages(clients, config, messages + invalid)
+        results["skipped"].extend(
+            {"intent": intent, "reason": "Superseded by a newer scheduler run"}
+            for intent in superseded
+        )
+        results["skipped_count"] += len(superseded)
         send_summary_email(clients["sns"], config, results, coverage)
 
         return {
@@ -121,18 +128,15 @@ def handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
 
 
 def _receive_messages(
-    sqs_client: SQSClient, queue_url: str, max_messages: int = 10
+    sqs_client: SQSClient, queue_url: str, timeout_seconds: float = SETTLE_TIMEOUT_SECONDS
 ) -> list[dict[str, Any]]:
     logger.info(f"Receiving messages from queue: {queue_url}")
     try:
-        messages = QueueAdapter(sqs_client=sqs_client, queue_url=queue_url).receive_messages(
-            max_messages=max_messages
-        )
+        adapter = QueueAdapter(sqs_client=sqs_client, queue_url=queue_url)
+        return adapter.receive_all_messages(timeout_seconds)
     except ClientError as e:
         logger.error(f"Failed to receive messages: {e!s}")
         raise
-    logger.info(f"Received {len(messages)} messages from queue")
-    return messages
 
 
 def _ok(message: str, *, executed: int) -> dict[str, Any]:

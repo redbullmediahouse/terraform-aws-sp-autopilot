@@ -529,6 +529,7 @@ def test_all_stale_intents_are_deleted_before_queuing(queue):
     assert planned > 0
     assert len(queue.messages) == planned
     assert all("stale" not in body for body in queue.bodies())
+    assert len({body["run_id"] for body in queue.bodies()}) == 1
 
 
 def test_nothing_is_queued_while_purchaser_holds_intents(mock_clients, queue):

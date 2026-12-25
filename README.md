@@ -271,7 +271,7 @@ The module consists of three Lambda functions with SQS queue coordination:
    - Messages include full details and idempotency tokens
 
 3. **Purchaser Lambda** (e.g., 10th of month)
-   - Processes queue messages
+   - Processes the queued intents of the newest scheduler run
    - Executes purchases via AWS CreateSavingsPlan API
    - Sends email summary
 
@@ -336,7 +336,7 @@ To cancel scheduled purchases before execution:
 3. Delete messages for unwanted purchases
 4. Purchaser Lambda will skip deleted messages
 
-**Timing:** Must be done between Scheduler and Purchaser runs (during review window). Polling for messages in the console hides them for the queue's visibility timeout (the purchaser's timeout, 5 minutes by default). A Scheduler run that finds hidden messages waits up to a minute, then fails without queuing anything and is retried by AWS.
+**Timing:** Must be done between Scheduler and Purchaser runs (during review window). Polling for messages in the console hides them from the Lambdas for the queue's visibility timeout (the purchaser's timeout, 5 minutes by default). A Lambda that finds messages hidden this way waits up to a minute, then fails without purchasing or queuing anything and is retried by AWS.
 
 ### Spike Guard
 
@@ -387,7 +387,7 @@ These are standard AWS service calls for the module's internal plumbing:
 
 | Service | API Calls | Purpose |
 |---------|-----------|---------|
-| **SQS** | `SendMessage`, `ReceiveMessage`, `DeleteMessage`, `GetQueueAttributes` | The scheduler deletes the intents of earlier runs and queues new ones; the purchaser consumes them. The scheduler reads the approximate message counts to see whether another run still holds messages. |
+| **SQS** | `SendMessage`, `ReceiveMessage`, `DeleteMessage`, `GetQueueAttributes` | The scheduler deletes the intents of earlier runs and queues new ones; the purchaser consumes them. Both read the approximate message counts to see whether another run still holds messages. |
 | **SNS** | `Publish` | Sends email/Slack/Teams notifications for scheduled purchases, completed purchases, spike guard blocks, errors, and reports. |
 | **S3** | `PutObject`, `GetObject`, `ListObjectsV2` | The reporter stores HTML/JSON/CSV reports in S3 and generates pre-signed URLs for sharing via email. |
 | **STS** | `AssumeRole` | Only used in AWS Organizations setups. Lambdas assume a cross-account role in the management account to access Cost Explorer and Savings Plans APIs. |

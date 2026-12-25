@@ -8,7 +8,7 @@ Lambdas to work with either real SQS queues or local filesystem-based queues.
 import json
 import logging
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sized
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -19,8 +19,8 @@ from . import local_mode
 logger = logging.getLogger(__name__)
 
 # An empty receive doesn't prove the queue is empty: in-flight and delayed messages are never
-# returned. Polling ends after this many receives in a row without stale messages, and only if the
-# queue's (approximate) message counts are zero.
+# returned. Polling ends after this many receives in a row without anything new, and only if the
+# queue's (approximate) message counts agree.
 IDLE_RECEIVES = 2
 POLL_WAIT_SECONDS = 2
 SETTLE_TIMEOUT_SECONDS = 60
@@ -134,6 +134,7 @@ class QueueAdapter:
 
         self._poll_until_settled(
             delete_stale,
+            held=(),
             timeout_seconds=timeout_seconds,
             VisibilityTimeout=STALE_VISIBILITY_SECONDS,
             MessageSystemAttributeNames=["SentTimestamp"],
@@ -143,19 +144,21 @@ class QueueAdapter:
     def _poll_until_settled(
         self,
         handle_batch: Callable[[list[dict[str, Any]]], bool],
+        held: Sized,
         timeout_seconds: float,
         **receive_params: Any,
     ) -> None:
         """
-        Receive batches until the queue is empty.
+        Receive batches until the queue holds no message other than the caller's.
 
         Args:
-            handle_batch: Processes a batch; returns whether it contained anything to process.
+            handle_batch: Processes a batch; returns whether it contained anything new.
+            held: The messages the caller has received and not deleted.
             timeout_seconds: How long to wait for in-flight and delayed messages.
             receive_params: Extra ReceiveMessage parameters.
 
         Raises:
-            QueueBusyError: If messages are still in flight or delayed after the timeout.
+            QueueBusyError: If other messages are still in flight or delayed after the timeout.
         """
         deadline = time.monotonic() + timeout_seconds
         idle_receives = 0
@@ -173,7 +176,7 @@ class QueueAdapter:
             idle_receives += 1
             if idle_receives < IDLE_RECEIVES:
                 continue
-            outstanding = self._count_messages()
+            outstanding = self._count_messages() - len(held)
             if outstanding <= 0:
                 return
             if time.monotonic() >= deadline:
@@ -240,31 +243,33 @@ class QueueAdapter:
             logger.error(f"Failed to send SQS message: {e}")
             raise
 
-    def receive_messages(
-        self, max_messages: int = 10, wait_time_seconds: int = 5
+    def receive_all_messages(
+        self, timeout_seconds: float = SETTLE_TIMEOUT_SECONDS
     ) -> list[dict[str, Any]]:
         """
-        Receive messages from the queue.
+        Receive every message of the queue, each once.
 
         Args:
-            max_messages: Maximum number of messages to receive.
-            wait_time_seconds: Long polling wait time (AWS mode only).
+            timeout_seconds: How long to wait for in-flight and delayed messages (AWS mode only).
 
         Returns:
             List of message dictionaries with keys: MessageId, Body, ReceiptHandle.
+
+        Raises:
+            QueueBusyError: If messages stay in flight or delayed, so the list is incomplete.
         """
         if self.is_local:
-            return self._receive_messages_local(max_messages)
-        return self._receive_messages_aws(max_messages, wait_time_seconds)
+            return self._receive_messages_local()
+        return self._receive_all_messages_aws(timeout_seconds)
 
-    def _receive_messages_local(self, max_messages: int) -> list[dict[str, Any]]:
+    def _receive_messages_local(self) -> list[dict[str, Any]]:
         """Receive messages in local mode by reading JSON files."""
         messages = []
 
         # Get all message files sorted by modification time (oldest first)
         message_files = sorted(self.queue_dir.glob("*.json"), key=lambda p: p.stat().st_mtime)
 
-        for file_path in message_files[:max_messages]:
+        for file_path in message_files:
             try:
                 with open(file_path) as f:
                     message_body = json.load(f)
@@ -283,23 +288,21 @@ class QueueAdapter:
         logger.info(f"Received {len(messages)} message(s) from local queue")
         return messages
 
-    def _receive_messages_aws(
-        self, max_messages: int, wait_time_seconds: int
-    ) -> list[dict[str, Any]]:
-        """Receive messages in AWS mode using SQS API."""
-        try:
-            response = self.sqs_client.receive_message(
-                QueueUrl=self.queue_url,
-                MaxNumberOfMessages=max_messages,
-                WaitTimeSeconds=wait_time_seconds,
-            )
+    def _receive_all_messages_aws(self, timeout_seconds: float) -> list[dict[str, Any]]:
+        """Receive all messages in AWS mode, tolerating redeliveries."""
+        messages: dict[str, dict[str, Any]] = {}
 
-            messages = response.get("Messages", [])
-            logger.info(f"Received {len(messages)} message(s) from SQS queue")
-            return messages
-        except Exception as e:
-            logger.error(f"Failed to receive SQS messages: {e}")
-            raise
+        def collect(batch: list[dict[str, Any]]) -> bool:
+            known = len(messages)
+            for message in batch:
+                # Deleting with the receipt handle of an earlier delivery may silently do nothing,
+                # so the latest one replaces it.
+                messages[message.get("MessageId") or message["ReceiptHandle"]] = message
+            return len(messages) > known
+
+        self._poll_until_settled(collect, held=messages, timeout_seconds=timeout_seconds)
+        logger.info(f"Received {len(messages)} message(s) from SQS queue")
+        return list(messages.values())
 
     def delete_message(self, receipt_handle: str) -> None:
         """

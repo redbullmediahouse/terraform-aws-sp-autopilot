@@ -34,13 +34,14 @@ See [main README](../../README.md#configuration-variables) for complete variable
 
 Only messages sent before the run started are deleted, so the intents of a concurrent scheduler run are never lost. The run fails without queuing anything if it finds newer messages, if a message can't be deleted, or if messages are still held by a purchaser (or delayed) after a minute. AWS retries failed scheduled runs twice.
 
-This is best effort: SQS message counts are approximate, and two runs that check the queue at the same moment can still both queue intents.
+This is best effort: SQS message counts are approximate, and two runs that check the queue at the same moment can still both queue intents. The purchaser only executes the intents with the newest `run_id`.
 
 ## Queue Message Format
 
 ```json
 {
   "client_token": "scheduler-compute-THREE_YEAR-2024-01-01T08:00:00+00:00",
+  "run_id": "2024-01-01T08:00:00.000000+00:00-1b9d6bcd-bbfd-4b2d-9b5d-ab8dfbbd4bed",
   "sp_type": "compute",
   "term": "THREE_YEAR",
   "hourly_commitment": 0.5,

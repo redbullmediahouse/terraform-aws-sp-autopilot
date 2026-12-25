@@ -8,13 +8,14 @@ Second component in the automation workflow. Runs on schedule (default: 10th of 
 
 ## Workflow
 
-1. Receive messages from SQS queue
-2. Get current coverage (excluding expiring plans)
-3. For each message:
+1. Receive all messages from SQS queue
+2. Drop extra copies of an intent, and intents of older scheduler runs
+3. Get current coverage (excluding expiring plans)
+4. For each message:
    - Execute purchase via CreateSavingsPlan API
    - Delete message on success
-4. Send aggregated email with all results
-5. Handle errors with immediate notification
+5. Send aggregated email with all results
+6. Handle errors with immediate notification
 
 ## Key Environment Variables
 
@@ -30,6 +31,12 @@ See [main README](../../README.md#configuration-variables) for complete variable
 ## Idempotency
 
 Purchases use AWS's `clientToken` parameter for idempotency. Safe to retry failed executions without risk of duplicate purchases.
+
+## Overlapping Runs
+
+The purchaser reads until the queue holds no other messages. If some are still in flight or delayed after a minute, it fails without purchasing anything and AWS retries the run. This is best effort, because SQS message counts are approximate.
+
+Each scheduler run covers the whole need, so only the intents with the newest `run_id` are purchased. Older ones, and intents without a `run_id` next to stamped ones, are deleted and listed as skipped in the summary.
 
 ## Testing
 

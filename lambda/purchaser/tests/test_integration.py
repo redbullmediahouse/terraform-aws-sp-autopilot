@@ -27,6 +27,8 @@ from datetime import UTC
 
 import handler
 
+from shared.queue_adapter import QueueBusyError
+
 
 SP_TYPE_MAP = {
     "compute": ("ComputeSavingsPlans", "offering-compute"),
@@ -86,6 +88,13 @@ def mock_clients():
     """Create mock AWS clients."""
     with patch("shared.handler_utils.initialize_clients") as mock_init:
         mock_sqs = Mock()
+        mock_sqs.get_queue_attributes.return_value = {
+            "Attributes": {
+                "ApproximateNumberOfMessages": "0",
+                "ApproximateNumberOfMessagesNotVisible": "0",
+                "ApproximateNumberOfMessagesDelayed": "0",
+            }
+        }
         mock_sns = Mock()
         mock_ce = Mock()
         mock_sp = Mock()
@@ -120,6 +129,184 @@ def test_empty_queue(mock_env_vars, mock_clients):
     assert not mock_clients["sns"].publish.called, (
         "SNS publish should NOT be called for empty queue"
     )
+
+
+def test_purchaser_reads_multiple_sqs_batches(mock_env_vars, mock_clients):
+    intents = [_purchase_intent(client_token=f"token-{i}") for i in range(12)]
+    messages = [
+        {"MessageId": str(i), "ReceiptHandle": str(i), "Body": json.dumps(intent)}
+        for i, intent in enumerate(intents)
+    ]
+    mock_clients["sqs"].receive_message.side_effect = [
+        {"Messages": messages[:10]},
+        {"Messages": messages[10:]},
+        {},
+        {},
+    ]
+    mock_clients["ce"].get_savings_plans_coverage.return_value = {"SavingsPlansCoverages": []}
+    mock_clients["savingsplans"].create_savings_plan.return_value = {"savingsPlanId": "sp-123"}
+    response = handler.handler({}, {})
+    assert json.loads(response["body"])["purchases_executed"] == 12
+    assert mock_clients["savingsplans"].create_savings_plan.call_count == 12
+
+
+def test_local_queue_reads_more_than_one_batch(monkeypatch, tmp_path):
+    monkeypatch.setenv("LOCAL_MODE", "true")
+    monkeypatch.setenv("LOCAL_DATA_DIR", str(tmp_path))
+    queue = tmp_path / "queue"
+    queue.mkdir()
+    for i in range(12):
+        (queue / f"{i}.json").write_text(json.dumps({"client_token": str(i)}))
+    assert len(handler._receive_messages(Mock(), "local")) == 12
+
+
+def _purchased_tokens(mock_clients):
+    calls = mock_clients["savingsplans"].create_savings_plan.call_args_list
+    return [call.kwargs["clientToken"] for call in calls]
+
+
+@pytest.fixture
+def queue(mock_env_vars, mock_clients, fake_sqs, monkeypatch):
+    """Simulated SQS queue, with purchases succeeding."""
+    monkeypatch.setattr("handler.boto3.client", Mock())  # Sends the error notifications
+    mock_clients["ce"].get_savings_plans_coverage.return_value = {"SavingsPlansCoverages": []}
+    mock_clients["savingsplans"].create_savings_plan.return_value = {"savingsPlanId": "sp-123"}
+    return fake_sqs
+
+
+def test_purchaser_drains_messages_an_empty_receive_misses(mock_clients, queue):
+    tokens = [f"token-{i}" for i in range(14)]
+    for token in tokens[:12]:
+        queue.put(_purchase_intent(client_token=token))
+    queue.put(_purchase_intent(client_token=tokens[12]), delayed_for=10)
+    queue.put(_purchase_intent(client_token=tokens[13]), hidden_for=40)
+    queue.empty_receives = 1
+
+    handler.handler({}, None)
+
+    assert sorted(_purchased_tokens(mock_clients)) == sorted(tokens)
+    assert queue.messages == {}
+
+
+def test_purchaser_polls_again_when_counts_lag_behind(mock_clients, queue):
+    """SQS updates its message counts with a delay, so a zero isn't trusted after one receive."""
+    counts = mock_clients["sqs"].get_queue_attributes
+    counts.side_effect = None
+    queue.put(_purchase_intent(client_token="token"))
+    queue.empty_receives = 1
+
+    handler.handler({}, None)
+
+    assert _purchased_tokens(mock_clients) == ["token"]
+
+
+@pytest.mark.parametrize("visible_intents", [0, 1])
+def test_purchaser_fails_without_buying_when_messages_stay_in_flight(
+    mock_clients, queue, visible_intents
+):
+    """An incomplete view isn't an empty queue: failing makes Lambda retry the run."""
+    queue.put(_purchase_intent(client_token="held"), hidden_for=300)
+    for i in range(visible_intents):
+        queue.put(_purchase_intent(client_token=f"visible-{i}"))
+    context = Mock(get_remaining_time_in_millis=lambda: 80_000)
+
+    with pytest.raises(QueueBusyError):
+        handler.handler({}, context)
+
+    assert _purchased_tokens(mock_clients) == []
+    assert len(queue.messages) == 1 + visible_intents
+    assert queue.now <= 22, "should wait for at most a quarter of the remaining time"
+
+
+def test_redelivered_message_is_bought_once_and_deleted(mock_clients, queue):
+    redelivered = queue.put(_purchase_intent(client_token="redelivered"))
+    queue.put(_purchase_intent(client_token="late"), delayed_for=6)
+    queue.at(2, lambda: queue.messages[redelivered].update(visible_at=queue.now))
+
+    handler.handler({}, None)
+
+    assert _purchased_tokens(mock_clients) == ["redelivered", "late"]
+    assert queue.messages == {}, "the latest receipt handle must be used to delete"
+
+
+def test_intent_queued_twice_is_bought_once(mock_clients, queue):
+    intent = _purchase_intent(client_token="token")
+    queue.put(intent, message_id="first")
+    queue.put(intent, message_id="copy")
+
+    handler.handler({}, None)
+
+    assert _purchased_tokens(mock_clients) == ["token"]
+    assert queue.messages == {}
+
+
+def test_only_newest_scheduler_run_is_bought(mock_clients, queue):
+    queue.put(_purchase_intent(client_token="new-1", run_id="2026-01-01T08:05:00.000000+00:00-a"))
+    queue.put(_purchase_intent(client_token="old", run_id="2026-01-01T08:00:00.000000+00:00-b"))
+    queue.put(_purchase_intent(client_token="unstamped"))
+    queue.put(_purchase_intent(client_token="new-2", run_id="2026-01-01T08:05:00.000000+00:00-a"))
+
+    response = handler.handler({}, None)
+
+    assert _purchased_tokens(mock_clients) == ["new-1", "new-2"]
+    assert queue.messages == {}
+    assert json.loads(response["body"])["purchases_skipped"] == 2
+    summary = mock_clients["sns"].publish.call_args.kwargs["Message"]
+    assert summary.count("Superseded by a newer scheduler run") == 2
+
+
+def test_nothing_is_bought_when_superseded_intent_cannot_be_deleted(mock_clients, queue):
+    queue.put(_purchase_intent(client_token="new", run_id="2"))
+    queue.put(_purchase_intent(client_token="old", run_id="1"))
+    mock_clients["sqs"].delete_message.side_effect = ClientError(
+        {"Error": {"Code": "ServiceUnavailable", "Message": "delete failed"}}, "DeleteMessage"
+    )
+
+    with pytest.raises(ClientError):
+        handler.handler({}, None)
+
+    assert _purchased_tokens(mock_clients) == []
+    assert len(queue.messages) == 2
+
+
+def test_malformed_message_does_not_block_valid_ones(mock_clients, queue, monkeypatch):
+    monkeypatch.setenv("SPIKE_GUARD_ENABLED", "true")
+    malformed = queue.put("not json")
+    queue.put(_purchase_intent(client_token="valid"))
+
+    handler.handler({}, None)
+
+    assert _purchased_tokens(mock_clients) == ["valid"]
+    assert list(queue.messages) == [malformed]
+    assert "Failed Purchases: 1" in mock_clients["sns"].publish.call_args.kwargs["Message"]
+
+
+def test_only_malformed_messages_are_reported(mock_clients, queue, monkeypatch):
+    monkeypatch.setenv("SPIKE_GUARD_ENABLED", "true")
+    malformed = queue.put("not json")
+
+    handler.handler({}, None)
+
+    assert list(queue.messages) == [malformed]
+    assert "Failed Purchases: 1" in mock_clients["sns"].publish.call_args.kwargs["Message"]
+
+
+def test_superseded_intents_are_reported_when_current_ones_are_blocked(
+    mock_clients, queue, monkeypatch
+):
+    monkeypatch.setenv("PURCHASE_COOLDOWN_DAYS", "7")
+    queue.put(_purchase_intent(client_token="new", run_id="2"))
+    queue.put(_purchase_intent(client_token="old", run_id="1"))
+
+    with patch(
+        "shared.savings_plans_metrics.get_recent_purchase_sp_types", return_value={"compute"}
+    ):
+        handler.handler({}, None)
+
+    assert _purchased_tokens(mock_clients) == []
+    assert queue.messages == {}
+    summary = mock_clients["sns"].publish.call_args.kwargs["Message"]
+    assert "Superseded by a newer scheduler run" in summary
 
 
 def test_valid_purchase_success(aws_mock_builder, mock_env_vars, mock_clients):

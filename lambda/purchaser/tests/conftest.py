@@ -29,3 +29,4 @@ aws_recommendation_compute_sp = _shared_conftest.aws_recommendation_compute_sp
 aws_recommendation_database_sp = _shared_conftest.aws_recommendation_database_sp
 aws_recommendation_sagemaker_sp = _shared_conftest.aws_recommendation_sagemaker_sp
 aws_mock_builder = _shared_conftest.aws_mock_builder
+fake_sqs = _shared_conftest.fake_sqs
