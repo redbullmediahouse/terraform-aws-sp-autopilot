@@ -77,7 +77,8 @@ resource "aws_iam_role_policy" "scheduler_sqs" {
       Effect = "Allow"
       Action = [
         "sqs:SendMessage",
-        "sqs:PurgeQueue",
+        "sqs:ReceiveMessage",
+        "sqs:DeleteMessage",
         "sqs:GetQueueAttributes"
       ]
       Resource = aws_sqs_queue.purchase_intents.arn

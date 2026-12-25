@@ -8,14 +8,15 @@ First component in the automation workflow. Runs on schedule (default: 1st of mo
 
 ## Workflow
 
-1. Purge stale queue messages
+1. Delete the queued intents of earlier runs
 2. Calculate current coverage (excluding expiring plans)
 3. Fetch AWS purchase recommendations
 4. Calculate purchase need based on coverage gap
 5. Apply split strategy (one_shot, fixed_step, or gap_split)
 6. Split by term mix (Compute SP only)
-7. Queue purchase intents to SQS
-8. Send notification email with results
+7. Check that no other scheduler run queued intents and no purchase was made meanwhile
+8. Queue purchase intents to SQS
+9. Send notification email with results
 
 ## Key Environment Variables
 
@@ -28,6 +29,12 @@ First component in the automation workflow. Runs on schedule (default: 1st of mo
 | `MANAGEMENT_ACCOUNT_ROLE_ARN` | — | Cross-account role ARN |
 
 See [main README](../../README.md#configuration-variables) for complete variable reference.
+
+## Overlapping Runs
+
+Only messages sent before the run started are deleted, so the intents of a concurrent scheduler run are never lost. The run fails without queuing anything if it finds newer messages, if a message can't be deleted, or if messages are still held by a purchaser (or delayed) after a minute. AWS retries failed scheduled runs twice.
+
+This is best effort: SQS message counts are approximate, and two runs that check the queue at the same moment can still both queue intents.
 
 ## Queue Message Format
 

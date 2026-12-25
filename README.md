@@ -259,7 +259,7 @@ The module consists of three Lambda functions with SQS queue coordination:
 **Workflow:**
 
 1. **Scheduler Lambda** (e.g., 1st of month)
-   - Purges stale queue messages
+   - Deletes the queued intents of earlier runs
    - Analyzes current coverage (separate for Compute/Database/SageMaker)
    - Gets AWS recommendations
    - Applies purchase strategy
@@ -336,7 +336,7 @@ To cancel scheduled purchases before execution:
 3. Delete messages for unwanted purchases
 4. Purchaser Lambda will skip deleted messages
 
-**Timing:** Must be done between Scheduler and Purchaser runs (during review window).
+**Timing:** Must be done between Scheduler and Purchaser runs (during review window). Polling for messages in the console hides them for the queue's visibility timeout (the purchaser's timeout, 5 minutes by default). A Scheduler run that finds hidden messages waits up to a minute, then fails without queuing anything and is retried by AWS.
 
 ### Spike Guard
 
@@ -387,7 +387,7 @@ These are standard AWS service calls for the module's internal plumbing:
 
 | Service | API Calls | Purpose |
 |---------|-----------|---------|
-| **SQS** | `SendMessage`, `ReceiveMessage`, `DeleteMessage`, `PurgeQueue` | The scheduler queues purchase intents; the purchaser consumes them. `PurgeQueue` clears stale messages at the start of each scheduler run. |
+| **SQS** | `SendMessage`, `ReceiveMessage`, `DeleteMessage`, `GetQueueAttributes` | The scheduler deletes the intents of earlier runs and queues new ones; the purchaser consumes them. The scheduler reads the approximate message counts to see whether another run still holds messages. |
 | **SNS** | `Publish` | Sends email/Slack/Teams notifications for scheduled purchases, completed purchases, spike guard blocks, errors, and reports. |
 | **S3** | `PutObject`, `GetObject`, `ListObjectsV2` | The reporter stores HTML/JSON/CSV reports in S3 and generates pre-signed URLs for sharing via email. |
 | **STS** | `AssumeRole` | Only used in AWS Organizations setups. Lambdas assume a cross-account role in the management account to access Cost Explorer and Savings Plans APIs. |

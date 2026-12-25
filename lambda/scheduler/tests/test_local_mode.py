@@ -8,6 +8,7 @@ Validates queue_adapter.py local mode code paths.
 import json
 import os
 import sys
+import time
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -37,6 +38,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
 import handler
+
+from shared.queue_adapter import QueueBusyError
 
 
 @pytest.fixture
@@ -177,3 +180,24 @@ def test_handler_local_mode_multiple_plan_types(mock_aws_clients, monkeypatch, a
 
     # At least one SP type should be present
     assert len(sp_types) >= 1
+
+
+def test_handler_local_mode_only_deletes_stale_messages(mock_aws_clients, monkeypatch, tmp_path):
+    """Messages of earlier runs are replaced, those of a concurrent run are kept."""
+    monkeypatch.setenv("LOCAL_MODE", "true")
+    monkeypatch.setenv("LOCAL_DATA_DIR", str(tmp_path))
+    queue_dir = tmp_path / "queue"
+    queue_dir.mkdir()
+    stale, concurrent = queue_dir / "stale.json", queue_dir / "concurrent.json"
+    stale.write_text("{}")
+    os.utime(stale, (time.time() - 60, time.time() - 60))
+
+    handler.handler({}, {})
+    assert not stale.exists()
+    assert list(queue_dir.glob("*.json"))
+
+    concurrent.write_text("{}")
+    os.utime(concurrent, (time.time() + 60, time.time() + 60))
+    with pytest.raises(QueueBusyError):
+        handler.handler({}, {})
+    assert list(queue_dir.iterdir()) == [concurrent]

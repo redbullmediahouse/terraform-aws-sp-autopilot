@@ -4,19 +4,21 @@ Scheduler Lambda - Analyzes usage and queues Savings Plan purchase intents.
 Supports Compute, Database, and SageMaker Savings Plans.
 
 This Lambda:
-1. Purges existing queue messages
+1. Deletes the queued purchase intents of earlier runs
 2. Calculates current coverage (excluding plans expiring within renewal_window_days)
 3. Gets AWS purchase recommendations
 4. Calculates purchase need based on selected target + split strategy
 5. Applies purchase limits (min_commitment_per_plan)
-6. Queues purchase intents to SQS
-7. Sends notification email with analysis results
+6. Checks that no other run touched the queue or purchased meanwhile
+7. Queues purchase intents to SQS
+8. Sends notification email with analysis results
 """
 
 from __future__ import annotations
 
 import json
 import logging
+from datetime import UTC, datetime
 from typing import Any, cast
 
 # Import new modular components
@@ -25,6 +27,7 @@ import queue_manager as queue_module
 from config import CONFIG_SCHEMA
 
 from shared import purchase_calculator as purchase_module
+from shared import savings_plans_metrics
 from shared.config_validation import validate_scheduler_config
 from shared.handler_utils import (
     initialize_clients,
@@ -32,6 +35,7 @@ from shared.handler_utils import (
     load_config_from_env,
     send_error_notification,
 )
+from shared.queue_adapter import settle_timeout
 from shared.spending_analyzer import SpendingAnalyzer
 
 
@@ -46,12 +50,14 @@ def handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
     Flow:
     1. Load and validate configuration
     2. Initialize AWS clients
-    3. Purge existing queue
+    3. Delete stale purchase intents
     4. Analyze current coverage
     5. Get AWS recommendations
     6. Calculate purchases using strategy
-    7. Queue purchases and send notification
+    7. Check for overlapping scheduler and purchaser runs
+    8. Queue purchases and send notification
     """
+    run_start = datetime.now(UTC)
     config = load_config_from_env(CONFIG_SCHEMA, validator=validate_scheduler_config)
 
     clients = initialize_clients(
@@ -64,9 +70,9 @@ def handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
     cooldown_days = config["purchase_cooldown_days"]
     cooldown_types: set[str] = set()
     if cooldown_days > 0:
-        from shared.savings_plans_metrics import get_recent_purchase_sp_types
-
-        cooldown_types = get_recent_purchase_sp_types(clients["savingsplans"], cooldown_days)
+        cooldown_types = savings_plans_metrics.get_recent_purchase_sp_types(
+            clients["savingsplans"], cooldown_days
+        )
 
         # If ALL enabled types are in cooldown, skip the entire run
         enabled_types: set[str] = set()
@@ -99,7 +105,9 @@ def handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
                 ),
             }
 
-    queue_module.purge_queue(clients["sqs"], config["queue_url"])
+    queue_module.delete_stale_intents(
+        clients["sqs"], config["queue_url"], run_start, settle_timeout(context)
+    )
 
     # Run spike guard (detect usage spikes before purchase calculation)
     analyzer = SpendingAnalyzer(clients["savingsplans"], clients["ce"])
@@ -138,6 +146,18 @@ def handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
 
     # Calculate purchases using selected strategy (strategies handle their own limits)
     purchase_plans = purchase_module.calculate_purchase_need(config, clients, spending_data)
+
+    if purchase_plans:
+        # Fails if another scheduler run queued intents since this one started
+        queue_module.delete_stale_intents(
+            clients["sqs"], config["queue_url"], run_start, settle_timeout(context)
+        )
+        # A purchaser that held intents when this run started has finished by now, and may have
+        # bought plans since the first cooldown check.
+        if cooldown_days > 0:
+            cooldown_types |= savings_plans_metrics.get_recent_purchase_sp_types(
+                clients["savingsplans"], cooldown_days
+            )
 
     # Filter out purchase plans for SP types in cooldown
     cooldown_blocked_plans = []

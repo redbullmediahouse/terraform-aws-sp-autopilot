@@ -10,8 +10,11 @@ All Lambda tests MUST follow these rules:
 4. Verify behavior through handler outputs and AWS calls
 """
 
+import itertools
 import json
+import time
 from pathlib import Path
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -319,3 +322,97 @@ def aws_mock_builder(aws_response):
             return data
 
     return AwsMockBuilder(aws_response)
+
+
+class FakeSqs:
+    """
+    In-memory SQS queue with visibility timeouts, delays and one receipt handle per delivery.
+
+    Its clock only advances by the wait time of receives that find nothing. Use at() to make
+    something happen at a given time.
+    """
+
+    def __init__(self):
+        self.now = 0
+        self.empty_receives = 0  # Receives to answer empty although messages are visible
+        self.messages = {}
+        self._events = []
+        self._ids = itertools.count()
+
+    def put(self, body, message_id=None, age=60, hidden_for=0, delayed_for=0):
+        """Queue a message sent age seconds ago, in flight or delayed for some time."""
+        message_id = message_id or f"id-{next(self._ids)}"
+        self.messages[message_id] = {
+            "body": body if isinstance(body, str) else json.dumps(body),
+            "sent": int((time.time() + self.now - age) * 1000),
+            "visible_at": self.now + max(hidden_for, delayed_for),
+            "delayed": delayed_for > 0,
+            "receives": 0,
+        }
+        return message_id
+
+    def at(self, seconds, action):
+        self._events.append((seconds, action))
+
+    def bodies(self):
+        return [json.loads(m["body"]) for m in self.messages.values()]
+
+    def send_message(self, **params):
+        return {"MessageId": self.put(params["MessageBody"], age=0)}
+
+    def receive_message(self, **params):
+        visible = [i for i, m in self.messages.items() if m["visible_at"] <= self.now]
+        if self.empty_receives or not visible:
+            self.empty_receives = max(0, self.empty_receives - 1)
+            self._advance(params["WaitTimeSeconds"])
+            return {}
+
+        batch = []
+        for message_id in visible[: params["MaxNumberOfMessages"]]:
+            message = self.messages[message_id]
+            message["receives"] += 1
+            message["visible_at"] = self.now + params.get("VisibilityTimeout", 300)
+            message["delayed"] = False
+            received = {
+                "MessageId": message_id,
+                "ReceiptHandle": f"{message_id}#{message['receives']}",
+                "Body": message["body"],
+            }
+            if "SentTimestamp" in params.get("MessageSystemAttributeNames", []):
+                received["Attributes"] = {"SentTimestamp": str(message["sent"])}
+            batch.append(received)
+        return {"Messages": batch}
+
+    def delete_message(self, **params):
+        """Like SQS, succeed without deleting when the receipt handle is outdated."""
+        message_id, receives = params["ReceiptHandle"].rsplit("#", 1)
+        if message_id in self.messages and self.messages[message_id]["receives"] == int(receives):
+            del self.messages[message_id]
+        return {}
+
+    def get_queue_attributes(self, **params):
+        hidden = [m for m in self.messages.values() if m["visible_at"] > self.now]
+        delayed = sum(m["delayed"] for m in hidden)
+        counts = {
+            "ApproximateNumberOfMessages": len(self.messages) - len(hidden),
+            "ApproximateNumberOfMessagesNotVisible": len(hidden) - delayed,
+            "ApproximateNumberOfMessagesDelayed": delayed,
+        }
+        return {"Attributes": {name: str(counts[name]) for name in params["AttributeNames"]}}
+
+    def _advance(self, seconds):
+        self.now += seconds
+        due = [action for at, action in self._events if at <= self.now]
+        self._events = [(at, action) for at, action in self._events if at > self.now]
+        for action in due:
+            action()
+
+
+@pytest.fixture
+def fake_sqs(mock_clients):
+    """Back the mocked SQS client of the test module with a FakeSqs."""
+    sqs = FakeSqs()
+    for operation in ("send_message", "receive_message", "delete_message", "get_queue_attributes"):
+        getattr(mock_clients["sqs"], operation).side_effect = getattr(sqs, operation)
+    with patch("shared.queue_adapter.time", Mock(monotonic=lambda: sqs.now)):
+        yield sqs

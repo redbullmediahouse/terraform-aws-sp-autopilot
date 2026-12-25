@@ -22,6 +22,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspa
 
 import handler
 
+from shared.queue_adapter import QueueBusyError
+
 
 @pytest.fixture
 def mock_env_vars(monkeypatch):
@@ -56,6 +58,14 @@ def mock_clients():
         mock_ce = Mock()
         mock_sqs = Mock()
         mock_sqs.send_message.return_value = {"MessageId": "msg-default"}
+        mock_sqs.receive_message.return_value = {}
+        mock_sqs.get_queue_attributes.return_value = {
+            "Attributes": {
+                "ApproximateNumberOfMessages": "0",
+                "ApproximateNumberOfMessagesNotVisible": "0",
+                "ApproximateNumberOfMessagesDelayed": "0",
+            }
+        }
         mock_sns = Mock()
         mock_sp = Mock()
         mock_sp.describe_savings_plans_offerings.return_value = {
@@ -125,7 +135,6 @@ def test_handler_cooldown_filters_per_type(
     monkeypatch.setenv("ENABLE_DATABASE_SP", "true")
     monkeypatch.setenv("PURCHASE_COOLDOWN_DAYS", "7")
 
-    mock_clients["sqs"].purge_queue.return_value = {}
     mock_clients["sns"].publish.return_value = {"MessageId": "test-msg"}
 
     def mock_recommendation(*args, **kwargs):
@@ -244,7 +253,6 @@ def test_get_recent_purchase_sp_types_multiple_types():
 
 def test_handler_follow_aws_strategy(mock_env_vars, mock_clients, aws_mock_builder):
     """Test follow_aws strategy uses 100% of AWS recommendations."""
-    mock_clients["sqs"].purge_queue.return_value = {}
     mock_clients[
         "ce"
     ].get_savings_plans_purchase_recommendation.return_value = aws_mock_builder.recommendation(
@@ -275,8 +283,6 @@ def test_handler_fixed_strategy(mock_env_vars, mock_clients, aws_mock_builder, m
     monkeypatch.setenv("MAX_PURCHASE_PERCENT", "5")
     monkeypatch.setenv("COVERAGE_TARGET_PERCENT", "99")
 
-    mock_clients["sqs"].purge_queue.return_value = {}
-
     mock_clients[
         "savingsplans"
     ].describe_savings_plans.return_value = aws_mock_builder.describe_savings_plans(plans_count=0)
@@ -300,7 +306,6 @@ def test_handler_fixed_strategy(mock_env_vars, mock_clients, aws_mock_builder, m
 
 def test_handler_compute_sp_enabled(mock_env_vars, mock_clients, aws_mock_builder):
     """Test Compute SP recommendations are fetched when enabled."""
-    mock_clients["sqs"].purge_queue.return_value = {}
     mock_clients[
         "ce"
     ].get_savings_plans_purchase_recommendation.return_value = aws_mock_builder.recommendation(
@@ -322,7 +327,6 @@ def test_handler_database_sp_enabled(mock_env_vars, mock_clients, aws_mock_build
     monkeypatch.setenv("ENABLE_COMPUTE_SP", "false")
     monkeypatch.setenv("ENABLE_DATABASE_SP", "true")
 
-    mock_clients["sqs"].purge_queue.return_value = {}
     mock_clients[
         "ce"
     ].get_savings_plans_purchase_recommendation.return_value = aws_mock_builder.recommendation(
@@ -343,7 +347,6 @@ def test_handler_sagemaker_sp_enabled(mock_env_vars, mock_clients, aws_mock_buil
     monkeypatch.setenv("ENABLE_COMPUTE_SP", "false")
     monkeypatch.setenv("ENABLE_SAGEMAKER_SP", "true")
 
-    mock_clients["sqs"].purge_queue.return_value = {}
     mock_clients[
         "ce"
     ].get_savings_plans_purchase_recommendation.return_value = aws_mock_builder.recommendation(
@@ -366,8 +369,6 @@ def test_handler_multiple_sp_types_enabled(
     monkeypatch.setenv("ENABLE_COMPUTE_SP", "true")
     monkeypatch.setenv("ENABLE_DATABASE_SP", "true")
 
-    mock_clients["sqs"].purge_queue.return_value = {}
-
     def mock_recommendation_side_effect(*args, **kwargs):
         sp_type = kwargs.get("SavingsPlansType")
         if sp_type == "COMPUTE_SP":
@@ -389,7 +390,6 @@ def test_handler_multiple_sp_types_enabled(
 
 def test_handler_no_recommendations(mock_env_vars, mock_clients, aws_mock_builder):
     """Test handling when AWS returns empty recommendation list."""
-    mock_clients["sqs"].purge_queue.return_value = {}
     mock_clients[
         "ce"
     ].get_savings_plans_purchase_recommendation.return_value = aws_mock_builder.recommendation(
@@ -417,8 +417,6 @@ def test_handler_applies_max_purchase_percent(
     monkeypatch.setenv("MIN_PURCHASE_PERCENT", "1")
     monkeypatch.setenv("MAX_PURCHASE_PERCENT", "10")
 
-    mock_clients["sqs"].purge_queue.return_value = {}
-
     # Mock for fixed strategy
     mock_clients["ce"].get_savings_plans_coverage.return_value = aws_mock_builder.coverage(
         coverage_percentage=50.0
@@ -440,7 +438,6 @@ def test_handler_filters_below_min_commitment(
     """Test handler completes successfully when recommendations are below minimum commitment."""
     monkeypatch.setenv("MIN_COMMITMENT_PER_PLAN", "15.0")  # Higher than typical recommendations
 
-    mock_clients["sqs"].purge_queue.return_value = {}
     mock_clients[
         "ce"
     ].get_savings_plans_purchase_recommendation.return_value = aws_mock_builder.recommendation(
@@ -461,7 +458,6 @@ def test_handler_lookback_period_mapping(
     """Test lookback_hours maps to correct AWS API parameters."""
     monkeypatch.setenv("LOOKBACK_HOURS", "168")
 
-    mock_clients["sqs"].purge_queue.return_value = {}
     mock_clients[
         "ce"
     ].get_savings_plans_purchase_recommendation.return_value = aws_mock_builder.recommendation(
@@ -479,7 +475,6 @@ def test_handler_lookback_period_mapping(
 
 def test_handler_cost_explorer_error(mock_env_vars, mock_clients):
     """Test error handling when Cost Explorer API fails."""
-    mock_clients["sqs"].purge_queue.return_value = {}
     mock_clients["ce"].get_savings_plans_purchase_recommendation.side_effect = ClientError(
         {"Error": {"Code": "ThrottlingException", "Message": "Rate exceeded"}},
         "GetSavingsPlansPurchaseRecommendation",
@@ -491,22 +486,114 @@ def test_handler_cost_explorer_error(mock_env_vars, mock_clients):
     assert exc_info.value.response["Error"]["Code"] == "ThrottlingException"
 
 
-def test_handler_queue_purge_error(mock_env_vars, mock_clients):
-    """Test error handling when queue purge fails."""
-    mock_clients["sqs"].purge_queue.side_effect = ClientError(
+def test_handler_queue_drain_error(mock_env_vars, mock_clients):
+    """Test error handling when deleting stale messages fails."""
+    mock_clients["sqs"].receive_message.side_effect = ClientError(
         {
             "Error": {
                 "Code": "AWS.SimpleQueueService.NonExistentQueue",
                 "Message": "Queue not found",
             }
         },
-        "PurgeQueue",
+        "ReceiveMessage",
     )
 
     with pytest.raises(ClientError) as exc_info:
         handler.handler({}, None)
 
     assert "NonExistentQueue" in str(exc_info.value)
+
+
+@pytest.fixture
+def queue(mock_env_vars, mock_clients, fake_sqs, aws_mock_builder):
+    """Simulated SQS queue, with a run that has intents to queue."""
+    mock_clients[
+        "ce"
+    ].get_savings_plans_purchase_recommendation.return_value = aws_mock_builder.recommendation(
+        "database", hourly_commitment=1.0
+    )
+    mock_clients["sns"].publish.return_value = {"MessageId": "test-msg"}
+    return fake_sqs
+
+
+def test_all_stale_intents_are_deleted_before_queuing(queue):
+    for i in range(12):
+        queue.put({"stale": i})
+    queue.put({"stale": "delayed"}, delayed_for=10)
+    queue.put({"stale": "held by a crashed purchaser"}, hidden_for=40)
+    queue.empty_receives = 1
+
+    response = handler.handler({}, None)
+
+    planned = json.loads(response["body"])["purchases_planned"]
+    assert planned > 0
+    assert len(queue.messages) == planned
+    assert all("stale" not in body for body in queue.bodies())
+
+
+def test_nothing_is_queued_while_purchaser_holds_intents(mock_clients, queue):
+    queue.put({"held": True}, hidden_for=300)
+
+    with pytest.raises(QueueBusyError):
+        handler.handler({}, None)
+
+    assert queue.bodies() == [{"held": True}]
+    assert not mock_clients["sqs"].send_message.called
+
+
+def test_intents_of_concurrent_scheduler_are_kept(mock_clients, queue):
+    """A run sending while this one analyzes usage must not lose its intents."""
+    recommendation = mock_clients["ce"].get_savings_plans_purchase_recommendation
+    response = recommendation.return_value
+
+    def concurrent_run_sends(**kwargs):
+        queue.put({"run": "old"})
+        queue.put({"run": "concurrent"}, age=0)
+        return response
+
+    recommendation.side_effect = concurrent_run_sends
+
+    with pytest.raises(QueueBusyError):
+        handler.handler({}, None)
+
+    assert queue.bodies() == [{"run": "concurrent"}]
+    assert not mock_clients["sqs"].send_message.called
+
+
+def test_nothing_is_queued_when_stale_intent_cannot_be_deleted(mock_clients, queue):
+    queue.put({"stale": True})
+    mock_clients["sqs"].delete_message.side_effect = ClientError(
+        {"Error": {"Code": "ServiceUnavailable", "Message": "delete failed"}}, "DeleteMessage"
+    )
+
+    with pytest.raises(ClientError):
+        handler.handler({}, None)
+
+    assert not mock_clients["sqs"].send_message.called
+
+
+def test_purchase_made_during_the_run_blocks_its_type(mock_clients, queue, monkeypatch):
+    """A purchaser holding an intent when the run starts buys it before the queue is settled."""
+    monkeypatch.setenv("PURCHASE_COOLDOWN_DAYS", "7")
+    held = queue.put({"held": True}, hidden_for=300)
+    purchased_types = set()
+
+    def purchaser_finishes():
+        del queue.messages[held]
+        purchased_types.add("compute")
+
+    queue.at(4, purchaser_finishes)
+
+    with patch(
+        "shared.savings_plans_metrics.get_recent_purchase_sp_types",
+        side_effect=lambda *_: set(purchased_types),
+    ):
+        response = handler.handler({}, None)
+
+    body = json.loads(response["body"])
+    assert body["purchases_planned"] == 0
+    assert body["purchases_blocked_by_cooldown"] > 0
+    assert not mock_clients["sqs"].send_message.called
 
 
 def test_handler_term_mix_splitting(mock_env_vars, mock_clients, aws_mock_builder, monkeypatch):
@@ -516,8 +603,6 @@ def test_handler_term_mix_splitting(mock_env_vars, mock_clients, aws_mock_builde
     monkeypatch.setenv("FIXED_STEP_PERCENT", "10")
     monkeypatch.setenv("COMPUTE_SP_TERM", "ONE_YEAR")  # Override default THREE_YEAR
     monkeypatch.setenv("COVERAGE_TARGET_PERCENT", "99")
-
-    mock_clients["sqs"].purge_queue.return_value = {}
 
     mock_clients["ce"].get_savings_plans_coverage.return_value = aws_mock_builder.coverage()
     mock_clients["sns"].publish.return_value = {"MessageId": "test-msg"}
@@ -538,8 +623,6 @@ def test_handler_expiring_plans_excluded_from_coverage(
     monkeypatch.setenv("TARGET_STRATEGY_TYPE", "dynamic")
     monkeypatch.setenv("SPLIT_STRATEGY_TYPE", "fixed_step")
     monkeypatch.setenv("FIXED_STEP_PERCENT", "10")
-
-    mock_clients["sqs"].purge_queue.return_value = {}
 
     mock_clients["ce"].get_savings_plans_coverage.return_value = aws_mock_builder.coverage(
         coverage_percentage=75.0
@@ -576,8 +659,6 @@ def test_handler_parallel_recommendation_fetching(
     monkeypatch.setenv("ENABLE_COMPUTE_SP", "true")
     monkeypatch.setenv("ENABLE_DATABASE_SP", "true")
 
-    mock_clients["sqs"].purge_queue.return_value = {}
-
     def mock_side_effect(*args, **kwargs):
         sp_type = kwargs.get("SavingsPlansType")
         if sp_type == "COMPUTE_SP":
@@ -595,7 +676,6 @@ def test_handler_parallel_recommendation_fetching(
 
 def test_handler_sns_notification_sent(mock_env_vars, mock_clients, aws_mock_builder):
     """Test SNS notification is sent with correct structure."""
-    mock_clients["sqs"].purge_queue.return_value = {}
     mock_clients[
         "ce"
     ].get_savings_plans_purchase_recommendation.return_value = aws_mock_builder.recommendation(
@@ -616,7 +696,6 @@ def test_handler_sns_notification_sent(mock_env_vars, mock_clients, aws_mock_bui
 
 def test_handler_queues_purchases(mock_env_vars, mock_clients, aws_mock_builder):
     """Test purchases are queued to SQS and notification email is sent."""
-    mock_clients["sqs"].purge_queue.return_value = {}
     mock_clients[
         "ce"
     ].get_savings_plans_purchase_recommendation.return_value = aws_mock_builder.recommendation(
@@ -628,7 +707,7 @@ def test_handler_queues_purchases(mock_env_vars, mock_clients, aws_mock_builder)
     response = handler.handler({}, None)
 
     assert response["statusCode"] == 200
-    assert mock_clients["sqs"].purge_queue.called
+    assert mock_clients["sqs"].receive_message.called
     assert mock_clients["sqs"].send_message.called
     assert mock_clients["sns"].publish.called
 
@@ -674,8 +753,6 @@ def test_handler_gap_split_strategy(mock_env_vars, mock_clients, aws_mock_builde
     monkeypatch.setenv("SPLIT_STRATEGY_TYPE", "gap_split")
     monkeypatch.setenv("GAP_SPLIT_DIVIDER", "2.0")
 
-    mock_clients["sqs"].purge_queue.return_value = {}
-
     mock_clients["ce"].get_savings_plans_coverage.return_value = aws_mock_builder.coverage(
         coverage_percentage=60.0
     )
@@ -698,8 +775,6 @@ def test_handler_empty_recommendations_all_sp_types(
     monkeypatch.setenv("ENABLE_DATABASE_SP", "true")
     monkeypatch.setenv("ENABLE_SAGEMAKER_SP", "true")
 
-    mock_clients["sqs"].purge_queue.return_value = {}
-
     def mock_empty_rec(*args, **kwargs):
         sp_type_map = {
             "COMPUTE_SP": "compute",
@@ -721,7 +796,6 @@ def test_handler_empty_recommendations_all_sp_types(
 
 def test_handler_payment_options_applied(mock_env_vars, mock_clients, aws_mock_builder):
     """Test payment options from config are applied to recommendations."""
-    mock_clients["sqs"].purge_queue.return_value = {}
     mock_clients[
         "ce"
     ].get_savings_plans_purchase_recommendation.return_value = aws_mock_builder.recommendation(
@@ -739,7 +813,6 @@ def test_handler_payment_options_applied(mock_env_vars, mock_clients, aws_mock_b
 
 def test_handler_successful_response_structure(mock_env_vars, mock_clients, aws_mock_builder):
     """Test handler returns correct response structure."""
-    mock_clients["sqs"].purge_queue.return_value = {}
     mock_clients[
         "ce"
     ].get_savings_plans_purchase_recommendation.return_value = aws_mock_builder.recommendation(
@@ -763,7 +836,6 @@ def test_handler_spike_guard_blocks_flagged_types(
     """Test spike guard blocks purchases for flagged SP types."""
     monkeypatch.setenv("SPIKE_GUARD_ENABLED", "true")
 
-    mock_clients["sqs"].purge_queue.return_value = {}
     mock_clients[
         "ce"
     ].get_savings_plans_purchase_recommendation.return_value = aws_mock_builder.recommendation(
@@ -803,7 +875,6 @@ def test_handler_spike_guard_allows_unflagged_types(
     """Test spike guard allows purchases for unflagged SP types."""
     monkeypatch.setenv("SPIKE_GUARD_ENABLED", "true")
 
-    mock_clients["sqs"].purge_queue.return_value = {}
     mock_clients[
         "ce"
     ].get_savings_plans_purchase_recommendation.return_value = aws_mock_builder.recommendation(

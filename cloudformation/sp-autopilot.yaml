@@ -936,7 +936,8 @@ Resources:
               - Effect: Allow
                 Action:
                   - sqs:SendMessage
-                  - sqs:PurgeQueue
+                  - sqs:ReceiveMessage
+                  - sqs:DeleteMessage
                   - sqs:GetQueueAttributes
                 Resource: !GetAtt PurchaseIntentsQueue.Arn
         - PolicyName: sns

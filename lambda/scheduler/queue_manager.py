@@ -1,7 +1,7 @@
 """
 Queue Manager - SQS operations for Scheduler Lambda.
 
-Handles purging the queue and queuing purchase intents.
+Handles deleting stale purchase intents and queuing new ones.
 Supports both AWS SQS and local filesystem modes.
 """
 
@@ -34,25 +34,25 @@ SP_TYPE_KEY_TO_FILTER = {
 }
 
 
-def purge_queue(sqs_client: SQSClient, queue_url: str) -> None:
+def delete_stale_intents(
+    sqs_client: SQSClient, queue_url: str, sent_before: datetime, timeout_seconds: float
+) -> None:
     """
-    Purge all existing messages from the queue.
+    Delete the purchase intents of earlier runs from the queue.
     Supports both AWS SQS and local filesystem modes.
 
     Args:
         sqs_client: Boto3 SQS client (not used in local mode)
         queue_url: SQS queue URL (not used in local mode)
+        sent_before: Start of this run; later intents belong to a concurrent run and are kept
+        timeout_seconds: How long to wait for intents held by a purchaser
+
+    Raises:
+        QueueBusyError: If intents of a concurrent run remain
     """
-    logger.info(f"Purging queue: {queue_url}")
-    try:
-        queue_adapter = QueueAdapter(sqs_client=sqs_client, queue_url=queue_url)
-        queue_adapter.purge_queue()
-        logger.info("Queue purged successfully")
-    except ClientError as e:
-        if e.response["Error"]["Code"] == "PurgeQueueInProgress":
-            logger.warning("Queue purge already in progress")
-        else:
-            raise
+    logger.info(f"Deleting stale purchase intents: {queue_url}")
+    queue_adapter = QueueAdapter(sqs_client=sqs_client, queue_url=queue_url)
+    queue_adapter.delete_stale_messages(sent_before, timeout_seconds)
 
 
 def queue_purchase_intents(

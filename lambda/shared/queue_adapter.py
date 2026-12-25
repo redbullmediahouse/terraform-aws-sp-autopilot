@@ -7,6 +7,8 @@ Lambdas to work with either real SQS queues or local filesystem-based queues.
 
 import json
 import logging
+import time
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -15,6 +17,35 @@ from . import local_mode
 
 
 logger = logging.getLogger(__name__)
+
+# An empty receive doesn't prove the queue is empty: in-flight and delayed messages are never
+# returned. Polling ends after this many receives in a row without stale messages, and only if the
+# queue's (approximate) message counts are zero.
+IDLE_RECEIVES = 2
+POLL_WAIT_SECONDS = 2
+SETTLE_TIMEOUT_SECONDS = 60
+
+# The scheduler deletes what it receives straight away. Messages it leaves alone must not stay
+# hidden for the queue's default, which is as long as the purchaser may run.
+STALE_VISIBILITY_SECONDS = 30
+
+MESSAGE_COUNT_ATTRIBUTES = [
+    "ApproximateNumberOfMessages",
+    "ApproximateNumberOfMessagesNotVisible",
+    "ApproximateNumberOfMessagesDelayed",
+]
+
+
+class QueueBusyError(RuntimeError):
+    """The queue holds messages of another run, so its content can't be acted on safely."""
+
+
+def settle_timeout(context: Any) -> float:
+    """Seconds to wait for other runs' messages, keeping most of the Lambda's time for its work."""
+    remaining_millis = getattr(context, "get_remaining_time_in_millis", None)
+    if remaining_millis is None:
+        return SETTLE_TIMEOUT_SECONDS
+    return min(SETTLE_TIMEOUT_SECONDS, remaining_millis() / 4000)
 
 
 class QueueAdapter:
@@ -43,39 +74,120 @@ class QueueAdapter:
         else:
             logger.info(f"Queue adapter initialized in AWS mode (queue: {queue_url})")
 
-    def purge_queue(self) -> None:
+    def delete_stale_messages(
+        self, sent_before: datetime, timeout_seconds: float = SETTLE_TIMEOUT_SECONDS
+    ) -> None:
         """
-        Purge all messages from the queue.
+        Delete the messages sent before a point in time, and make sure none is left.
 
-        In AWS mode: Calls SQS PurgeQueue API.
-        In local mode: Deletes all JSON files from the queue directory.
+        Messages sent later belong to a concurrent run and are never deleted.
+
+        Args:
+            sent_before: Timezone-aware cutoff.
+            timeout_seconds: How long to wait for in-flight and delayed messages (AWS mode only).
+
+        Raises:
+            QueueBusyError: If newer messages are queued, or messages stay in flight or delayed.
         """
         if self.is_local:
-            self._purge_queue_local()
+            self._delete_stale_messages_local(sent_before)
         else:
-            self._purge_queue_aws()
+            self._delete_stale_messages_aws(sent_before, timeout_seconds)
 
-    def _purge_queue_local(self) -> None:
-        """Purge queue in local mode by deleting all message files."""
-        deleted_count = 0
+    def _delete_stale_messages_local(self, sent_before: datetime) -> None:
+        """Delete the message files last written before the cutoff."""
+        deleted = newer = 0
         for file_path in self.queue_dir.glob("*.json"):
             try:
+                if file_path.stat().st_mtime >= sent_before.timestamp():
+                    newer += 1
+                    continue
                 file_path.unlink()
-                deleted_count += 1
-                logger.debug(f"Deleted local queue message: {file_path.name}")
-            except Exception as e:
-                logger.error(f"Failed to delete queue file {file_path}: {e}")
+                deleted += 1
+            except FileNotFoundError:
+                logger.info(f"Already consumed by another run: {file_path.name}")
 
-        logger.info(f"Purged local queue: deleted {deleted_count} message(s)")
+        logger.info(f"Deleted {deleted} stale message(s) from local queue")
+        if newer:
+            raise QueueBusyError(
+                f"{newer} message(s) were queued by another run since {sent_before}"
+            )
 
-    def _purge_queue_aws(self) -> None:
-        """Purge queue in AWS mode using SQS API."""
-        try:
-            self.sqs_client.purge_queue(QueueUrl=self.queue_url)
-            logger.info(f"Initiated purge for SQS queue: {self.queue_url}")
-        except Exception as e:
-            logger.error(f"Failed to purge SQS queue: {e}")
-            raise
+    def _delete_stale_messages_aws(self, sent_before: datetime, timeout_seconds: float) -> None:
+        """Receive and delete stale messages; PurgeQueue would also delete newly sent ones."""
+        # SentTimestamp has whole milliseconds; rounding down keeps messages sent in the same one
+        cutoff_millis = int(sent_before.timestamp() * 1000)
+        deleted = 0
+
+        def delete_stale(batch: list[dict[str, Any]]) -> bool:
+            nonlocal deleted
+            stale = [m for m in batch if int(m["Attributes"]["SentTimestamp"]) < cutoff_millis]
+            for message in stale:
+                self._delete_message_aws(message["ReceiptHandle"])
+            deleted += len(stale)
+            newer = len(batch) - len(stale)
+            if newer:
+                raise QueueBusyError(
+                    f"{newer} message(s) were queued by another run since {sent_before}"
+                )
+            return bool(stale)
+
+        self._poll_until_settled(
+            delete_stale,
+            timeout_seconds=timeout_seconds,
+            VisibilityTimeout=STALE_VISIBILITY_SECONDS,
+            MessageSystemAttributeNames=["SentTimestamp"],
+        )
+        logger.info(f"Deleted {deleted} stale message(s) from SQS queue")
+
+    def _poll_until_settled(
+        self,
+        handle_batch: Callable[[list[dict[str, Any]]], bool],
+        timeout_seconds: float,
+        **receive_params: Any,
+    ) -> None:
+        """
+        Receive batches until the queue is empty.
+
+        Args:
+            handle_batch: Processes a batch; returns whether it contained anything to process.
+            timeout_seconds: How long to wait for in-flight and delayed messages.
+            receive_params: Extra ReceiveMessage parameters.
+
+        Raises:
+            QueueBusyError: If messages are still in flight or delayed after the timeout.
+        """
+        deadline = time.monotonic() + timeout_seconds
+        idle_receives = 0
+        while True:
+            response = self.sqs_client.receive_message(
+                QueueUrl=self.queue_url,
+                MaxNumberOfMessages=10,
+                WaitTimeSeconds=POLL_WAIT_SECONDS,
+                **receive_params,
+            )
+            if handle_batch(response.get("Messages", [])):
+                idle_receives = 0
+                continue
+
+            idle_receives += 1
+            if idle_receives < IDLE_RECEIVES:
+                continue
+            outstanding = self._count_messages()
+            if outstanding <= 0:
+                return
+            if time.monotonic() >= deadline:
+                raise QueueBusyError(
+                    f"About {outstanding} queued message(s) are delayed or held by another run, "
+                    f"still after waiting {timeout_seconds:.0f}s"
+                )
+
+    def _count_messages(self) -> int:
+        """Approximate number of messages in the queue: visible, in flight and delayed."""
+        attributes = self.sqs_client.get_queue_attributes(
+            QueueUrl=self.queue_url, AttributeNames=MESSAGE_COUNT_ATTRIBUTES
+        )["Attributes"]
+        return sum(int(attributes[name]) for name in MESSAGE_COUNT_ATTRIBUTES)
 
     def send_message(self, message_body: dict[str, Any]) -> str:
         """
@@ -101,10 +213,12 @@ class QueueAdapter:
         # Sanitize filename
         safe_filename = client_token.replace("/", "-").replace(":", "-")
         file_path = self.queue_dir / f"{safe_filename}.json"
+        partial_path = self.queue_dir / f"{safe_filename}.json.partial"
 
         try:
-            with open(file_path, "w") as f:
+            with open(partial_path, "w") as f:
                 json.dump(message_body, f, indent=2, default=str)
+            partial_path.replace(file_path)  # A concurrent reader never sees half a message
 
             logger.info(f"Sent local queue message: {file_path.name}")
             return file_path.name
