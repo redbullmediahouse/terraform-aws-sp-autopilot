@@ -39,6 +39,7 @@ def process_purchase_messages(
     }
 
     for message in messages:
+        purchase_intent: dict[str, Any] = {}
         try:
             purchase_intent = json.loads(message["Body"])
 
@@ -54,18 +55,32 @@ def process_purchase_messages(
 
             sp_id = execute_purchase(clients["savingsplans"], config, purchase_intent)
             logger.info(f"Purchase successful: {sp_id}")
-            results["successful"].append({"intent": purchase_intent, "sp_id": sp_id})
-            results["successful_count"] += 1
 
-            QueueAdapter(sqs_client=clients["sqs"], queue_url=config["queue_url"]).delete_message(
-                message["ReceiptHandle"]
+            queue_adapter = QueueAdapter(
+                sqs_client=clients["sqs"],
+                queue_url=config["queue_url"],
             )
+            successful_result = {"intent": purchase_intent, "sp_id": sp_id}
+            try:
+                queue_adapter.delete_message(message["ReceiptHandle"])
+            except ClientError as delete_error:
+                logger.error(f"Purchase succeeded but queue delete failed: {delete_error}")
+                try:
+                    queue_adapter.delete_message(message["ReceiptHandle"])
+                except ClientError as retry_error:
+                    logger.error(f"Queue delete retry failed: {retry_error}")
+                    successful_result["warning"] = (
+                        "Purchase succeeded but queued message could not be deleted"
+                    )
+
+            results["successful"].append(successful_result)
+            results["successful_count"] += 1
 
         except ClientError as e:
             logger.error(f"Failed to process purchase: {e!s}")
             results["failed"].append(
                 {
-                    "intent": purchase_intent if "purchase_intent" in locals() else {},
+                    "intent": purchase_intent,
                     "error": str(e),
                 }
             )
@@ -187,8 +202,14 @@ def send_summary_email(
 
 
 def _term_string(term_seconds: int) -> str:
+    known_terms = {
+        31536000: "1-year",
+        94608000: "3-year",
+    }
+    if term_seconds in known_terms:
+        return known_terms[term_seconds]
     term_years = term_seconds / (365.25 * 24 * 3600)
-    return f"{term_years:.0f}-year" if term_years == int(term_years) else f"{term_years:.1f}-year"
+    return f"{term_years:.1f}-year"
 
 
 def _sp_type_display(sp_type: str) -> str:

@@ -90,6 +90,20 @@ def test_invalid_commitment_type():
         validate_purchase_intent(purchase_intent)
 
 
+@pytest.mark.parametrize("commitment", ["NaN", "inf", "-1", "0"])
+def test_commitment_must_be_finite_and_positive(commitment):
+    purchase_intent = {
+        "client_token": "test-token-123",
+        "offering": {"id": "offering-abc-456", "plan_type": "Compute"},
+        "commitment": commitment,
+        "sp_type": "ComputeSavingsPlans",
+        "term_seconds": 94608000,
+        "payment_option": "NO_UPFRONT",
+    }
+    with pytest.raises(ValueError, match="finite positive"):
+        validate_purchase_intent(purchase_intent)
+
+
 def test_purchase_intent_not_dict():
     """Test that non-dict purchase intent raises ValueError."""
     with pytest.raises(ValueError, match="must be a dictionary"):

@@ -62,9 +62,15 @@ def apply_spike_guard(
     Compare against the current 14-day average; a drop confirms the earlier
     spike was transient, so those purchases should be cancelled.
     """
-    first_body = json.loads(messages[0]["Body"])
-    scheduling_avgs = first_body.get("scheduling_avg_hourly_total")
-    if not scheduling_avgs:
+    scheduling_avgs_by_type: dict[str, float] = {}
+    for message in messages:
+        body = json.loads(message["Body"])
+        avgs = body.get("scheduling_avg_hourly_total")
+        if isinstance(avgs, dict):
+            for sp_type, avg in avgs.items():
+                scheduling_avgs_by_type.setdefault(sp_type, float(avg))
+
+    if not scheduling_avgs_by_type:
         logger.info("No scheduling_avg_hourly_total in message — skipping purchasing spike guard")
         return messages
 
@@ -72,7 +78,11 @@ def apply_spike_guard(
     from shared.usage_decline_check import run_purchasing_spike_guard
 
     analyzer = SpendingAnalyzer(clients["savingsplans"], clients["ce"])
-    guard_results = run_purchasing_spike_guard(analyzer, scheduling_avgs, config)
+    guard_results = run_purchasing_spike_guard(
+        analyzer,
+        scheduling_avgs_by_type,
+        config,
+    )
 
     flagged_types = {t for t, r in guard_results.items() if r["flagged"]}
     if not flagged_types:

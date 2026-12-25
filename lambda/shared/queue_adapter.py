@@ -69,13 +69,24 @@ class QueueAdapter:
         logger.info(f"Purged local queue: deleted {deleted_count} message(s)")
 
     def _purge_queue_aws(self) -> None:
-        """Purge queue in AWS mode using SQS API."""
-        try:
-            self.sqs_client.purge_queue(QueueUrl=self.queue_url)
-            logger.info(f"Initiated purge for SQS queue: {self.queue_url}")
-        except Exception as e:
-            logger.error(f"Failed to purge SQS queue: {e}")
-            raise
+        """Drain queue in AWS mode to avoid the PurgeQueue send race."""
+        deleted = 0
+        while True:
+            response = self.sqs_client.receive_message(
+                QueueUrl=self.queue_url,
+                MaxNumberOfMessages=10,
+                WaitTimeSeconds=5,
+            )
+            messages = response.get("Messages", [])
+            if not messages:
+                break
+            for message in messages:
+                self.sqs_client.delete_message(
+                    QueueUrl=self.queue_url,
+                    ReceiptHandle=message["ReceiptHandle"],
+                )
+                deleted += 1
+        logger.info(f"Drained SQS queue: deleted {deleted} message(s)")
 
     def send_message(self, message_body: dict[str, Any]) -> str:
         """

@@ -40,9 +40,12 @@ def check_usage_spike(
     results = {}
     for sp_type, long_avg in long_term_avgs.items():
         short_avg = short_term_avgs.get(sp_type, 0.0)
-        spike_pct = (short_avg - long_avg) / long_avg * 100 if long_avg > 0 else 0.0
-
-        flagged = spike_pct >= threshold_percent
+        if long_avg == 0 and short_avg > 0:
+            spike_pct = float("inf")
+            flagged = True
+        else:
+            spike_pct = (short_avg - long_avg) / long_avg * 100 if long_avg > 0 else 0.0
+            flagged = spike_pct >= threshold_percent
         results[sp_type] = {
             "flagged": flagged,
             "long_term_avg": long_avg,
