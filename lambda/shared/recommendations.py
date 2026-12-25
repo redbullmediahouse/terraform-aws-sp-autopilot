@@ -15,6 +15,7 @@ if TYPE_CHECKING:
 
 from shared.aws_debug import add_response
 from shared.handler_utils import configure_logging
+from shared.sp_types import get_term
 
 
 logger = logging.getLogger()
@@ -24,23 +25,28 @@ SP_TYPE_CONFIG = {
     "compute": {
         "name": "Compute",
         "savings_plans_type": "COMPUTE_SP",
-        "payment_option": "ALL_UPFRONT",
     },
     "database": {
         "name": "Database",
         "savings_plans_type": "DATABASE_SP",
-        "payment_option": "NO_UPFRONT",
     },
     "sagemaker": {
         "name": "SageMaker",
         "savings_plans_type": "SAGEMAKER_SP",
-        "payment_option": "NO_UPFRONT",
     },
+}
+
+TERM_TO_AWS = {
+    "ONE_YEAR": "ONE_YEAR",
+    "THREE_YEAR": "THREE_YEARS",
 }
 
 
 def _fetch_sp_recommendation(
-    ce_client: CostExplorerClient, lookback_period: str, sp_key: str
+    ce_client: CostExplorerClient,
+    lookback_period: str,
+    sp_key: str,
+    config: dict[str, Any],
 ) -> dict[str, Any] | None:
     """Fetch a Savings Plan recommendation from AWS Cost Explorer."""
     sp_config = SP_TYPE_CONFIG[sp_key]
@@ -48,11 +54,16 @@ def _fetch_sp_recommendation(
 
     logger.info(f"Fetching {sp_name} Savings Plan recommendations")
     try:
+        sp_type_config = {
+            "compute": "compute_sp_payment_option",
+            "database": "database_sp_payment_option",
+            "sagemaker": "sagemaker_sp_payment_option",
+        }
         params = {
             "SavingsPlansType": sp_config["savings_plans_type"],
             "LookbackPeriodInDays": lookback_period,
-            "TermInYears": "ONE_YEAR",
-            "PaymentOption": sp_config["payment_option"],
+            "TermInYears": TERM_TO_AWS[get_term(sp_key, config)],
+            "PaymentOption": config[sp_type_config[sp_key]],
         }
         response = ce_client.get_savings_plans_purchase_recommendation(**params)
 
@@ -121,7 +132,7 @@ def get_aws_recommendations(
         with ThreadPoolExecutor(max_workers=len(enabled_types)) as executor:
             futures = {
                 executor.submit(
-                    _fetch_sp_recommendation, ce_client, lookback_period, sp_key
+                    _fetch_sp_recommendation, ce_client, lookback_period, sp_key, config
                 ): sp_key
                 for sp_key in enabled_types
             }

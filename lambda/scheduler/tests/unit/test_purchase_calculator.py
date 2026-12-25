@@ -82,6 +82,39 @@ def test_aws_target_compute_gap(aws_config):
     assert result[0]["recommendation_id"] == "rec-12345"
 
 
+def test_aws_target_recommendation_matches_configured_compute_terms(aws_config):
+    """Compute AWS recommendation parameters match the configured purchase."""
+    from unittest.mock import Mock
+
+    aws_config["enable_database_sp"] = False
+    aws_config["enable_sagemaker_sp"] = False
+    aws_config["compute_sp_term"] = "ONE_YEAR"
+    aws_config["compute_sp_payment_option"] = "NO_UPFRONT"
+
+    mock_ce_client = Mock()
+    mock_ce_client.get_savings_plans_purchase_recommendation.return_value = {
+        "Metadata": {"RecommendationId": "rec-configured", "LookbackPeriodInDays": "30"},
+        "SavingsPlansPurchaseRecommendation": {
+            "SavingsPlansPurchaseRecommendationDetails": [
+                {"HourlyCommitmentToPurchase": "13.0"}
+            ]
+        },
+    }
+
+    result = purchase_calculator.calculate_purchase_need(
+        aws_config, {"ce": mock_ce_client}, spending_data=None
+    )
+
+    mock_ce_client.get_savings_plans_purchase_recommendation.assert_called_once_with(
+        SavingsPlansType="COMPUTE_SP",
+        LookbackPeriodInDays="THIRTY_DAYS",
+        TermInYears="ONE_YEAR",
+        PaymentOption="NO_UPFRONT",
+    )
+    assert result[0]["term"] == "ONE_YEAR"
+    assert result[0]["payment_option"] == "NO_UPFRONT"
+
+
 def test_aws_target_database_gap(aws_config):
     """Test AWS target with Database SP recommendation."""
     from unittest.mock import Mock
