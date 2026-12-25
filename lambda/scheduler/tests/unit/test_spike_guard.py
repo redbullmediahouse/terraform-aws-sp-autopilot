@@ -1,5 +1,7 @@
 from unittest.mock import Mock, patch
 
+from email_notifications import send_spike_guard_email
+
 from shared.usage_decline_check import (
     check_usage_drop,
     check_usage_spike,
@@ -31,6 +33,16 @@ def test_check_usage_spike_zero_baseline():
     result = check_usage_spike(
         long_term_avgs={"compute": 0.0},
         short_term_avgs={"compute": 1.0},
+        threshold_percent=20,
+    )
+    assert result["compute"]["flagged"] is True
+    assert result["compute"]["change_percent"] is None
+
+
+def test_check_usage_spike_no_usage_at_all():
+    result = check_usage_spike(
+        long_term_avgs={"compute": 0.0},
+        short_term_avgs={"compute": 0.0},
         threshold_percent=20,
     )
     assert result["compute"]["flagged"] is False
@@ -134,8 +146,13 @@ def test_run_purchasing_spike_guard_detects_drop(mock_fetch):
         "spike_guard_short_lookback_days": 14,
         "spike_guard_threshold_percent": 20,
     }
-    results = run_purchasing_spike_guard(Mock(), scheduling_avgs={"compute": 1.0}, config=config)
-    assert results["compute"]["flagged"] is True
+    results = run_purchasing_spike_guard(
+        Mock(), scheduling_avgs=[{"compute": 1.0}, {}, {"compute": 0.7}], config=config
+    )
+    assert results[0]["compute"]["flagged"] is True
+    assert results[1] == {}
+    assert results[2]["compute"]["flagged"] is False
+    assert mock_fetch.call_count == 1
 
 
 @patch("shared.usage_decline_check.fetch_averages")
@@ -145,5 +162,20 @@ def test_run_purchasing_spike_guard_no_drop(mock_fetch):
         "spike_guard_short_lookback_days": 14,
         "spike_guard_threshold_percent": 20,
     }
-    results = run_purchasing_spike_guard(Mock(), scheduling_avgs={"compute": 1.0}, config=config)
-    assert results["compute"]["flagged"] is False
+    results = run_purchasing_spike_guard(Mock(), scheduling_avgs=[{"compute": 1.0}], config=config)
+    assert results[0]["compute"]["flagged"] is False
+
+
+def test_spike_guard_email_without_baseline():
+    sns_client = Mock()
+    guard_results = check_usage_spike({"compute": 0.0}, {"compute": 1.0}, threshold_percent=20)
+
+    send_spike_guard_email(
+        sns_client,
+        {"sns_topic_arn": "topic", "spike_guard_threshold_percent": 20},
+        [{"sp_type": "compute", "hourly_commitment": 0.5}],
+        guard_results,
+    )
+
+    message = sns_client.publish.call_args[1]["Message"]
+    assert "Spike: new usage, no baseline" in message

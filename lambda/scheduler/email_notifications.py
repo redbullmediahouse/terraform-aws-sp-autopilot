@@ -228,12 +228,14 @@ def send_spike_guard_email(
 
     for sp_type in sorted(flagged_types):
         result = guard_results.get(sp_type, {})
+        change = result.get("change_percent", 0)
+        spike = "new usage, no baseline" if change is None else f"+{change:.1f}%"
         lines.extend(
             [
                 f"  {sp_type.upper()} Savings Plan:",
                 f"    Long-term avg: ${result.get('long_term_avg', 0):.4f}/hour",
                 f"    Short-term avg: ${result.get('short_term_avg', 0):.4f}/hour",
-                f"    Spike: +{result.get('change_percent', 0):.1f}%",
+                f"    Spike: {spike}",
                 "",
             ]
         )

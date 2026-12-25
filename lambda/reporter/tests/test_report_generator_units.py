@@ -391,6 +391,22 @@ class TestUsageGuardWarningBanner:
         assert "$1.3000/h" in html
         assert "purchase_strategy.spike_guard" in html
 
+    def test_renders_new_usage_without_baseline(self):
+        results = {
+            "compute": {
+                "flagged": True,
+                "long_term_avg": 0.0,
+                "short_term_avg": 1.3,
+                "change_percent": None,
+            }
+        }
+        config = {
+            "spike_guard_long_lookback_days": 90,
+            "spike_guard_short_lookback_days": 14,
+        }
+        html = _render_spike_guard_warning_banner(results, config)
+        assert "New usage, no baseline" in html
+
     def test_renders_multiple_types(self):
         results = {
             "compute": {

@@ -758,19 +758,7 @@ def test_spike_guard_blocks_purchase_on_usage_drop(mock_env_vars, mock_clients, 
     mock_clients["sqs"].delete_message.return_value = {}
     mock_clients["sns"].publish.return_value = {"MessageId": "test-msg"}
 
-    guard_results = {
-        "compute": {
-            "flagged": True,
-            "baseline_avg": 10.0,
-            "current_avg": 7.0,
-            "change_percent": 30.0,
-        }
-    }
-
-    with patch(
-        "shared.usage_decline_check.run_purchasing_spike_guard",
-        return_value=guard_results,
-    ):
+    with patch("shared.usage_decline_check.fetch_averages", return_value={"compute": 7.0}):
         response = handler.handler({}, {})
 
     assert response["statusCode"] == 200
@@ -806,15 +794,6 @@ def test_spike_guard_allows_purchase_when_no_drop(mock_env_vars, mock_clients, m
     }
     mock_clients["sns"].publish.return_value = {"MessageId": "test-msg"}
 
-    guard_results = {
-        "compute": {
-            "flagged": False,
-            "baseline_avg": 10.0,
-            "current_avg": 9.5,
-            "change_percent": 5.0,
-        }
-    }
-
     mock_clients["ce"].get_savings_plans_coverage.return_value = {
         "SavingsPlansCoverages": [
             {
@@ -833,15 +812,54 @@ def test_spike_guard_allows_purchase_when_no_drop(mock_env_vars, mock_clients, m
     }
     mock_clients["sqs"].delete_message.return_value = {}
 
-    with patch(
-        "shared.usage_decline_check.run_purchasing_spike_guard",
-        return_value=guard_results,
-    ):
+    with patch("shared.usage_decline_check.fetch_averages", return_value={"compute": 9.5}):
         response = handler.handler({}, {})
 
     assert response["statusCode"] == 200
     body = json.loads(response["body"])
     assert body["purchases_executed"] == 1
+
+
+def test_spike_guard_checks_each_message_against_its_own_baseline(mock_clients):
+    """A message without a baseline, or with an older one, does not decide for the others."""
+    from guards import apply_spike_guard
+
+    def message(name, **extra):
+        intent = _purchase_intent(client_token=name, **extra)
+        return {"Body": json.dumps(intent), "ReceiptHandle": name}
+
+    messages = [
+        {"Body": "not json", "ReceiptHandle": "unreadable"},
+        message("no-baseline"),
+        message("low-baseline", scheduling_avg_hourly_total={"compute": 7.5, "database": 99.0}),
+        message("high-baseline", scheduling_avg_hourly_total={"compute": 10.0, "database": 4.0}),
+        message("db", sp_type="database", scheduling_avg_hourly_total={"database": 4.0}),
+    ]
+    config = {
+        "queue_url": "queue",
+        "sns_topic_arn": "topic",
+        "spike_guard_short_lookback_days": 14,
+        "spike_guard_threshold_percent": 20,
+    }
+
+    with patch(
+        "shared.usage_decline_check.fetch_averages", return_value={"compute": 7.0, "database": 4.0}
+    ) as fetch:
+        processable = apply_spike_guard(mock_clients, config, messages)
+
+    assert [m["ReceiptHandle"] for m in processable] == [
+        "unreadable",
+        "no-baseline",
+        "low-baseline",
+        "db",
+    ]
+    assert fetch.call_count == 1
+    deleted = [c[1]["ReceiptHandle"] for c in mock_clients["sqs"].delete_message.call_args_list]
+    assert deleted == ["high-baseline"]
+    notification = mock_clients["sns"].publish.call_args[1]["Message"]
+    assert "Scheduling-time avg: $10.0000/hour" in notification
+    assert "Current avg: $7.0000/hour" in notification
+    assert "Drop: -30.0%" in notification
 
 
 def test_spike_guard_skips_without_scheduling_avgs(mock_env_vars, mock_clients, monkeypatch):

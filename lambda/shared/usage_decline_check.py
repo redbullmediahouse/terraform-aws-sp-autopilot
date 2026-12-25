@@ -36,25 +36,32 @@ def check_usage_spike(
 
     Returns:
         {sp_type: {flagged: bool, long_term_avg, short_term_avg, change_percent}}
+        New usage on a zero baseline is always flagged. It has no meaningful percentage,
+        so change_percent is None.
     """
     results = {}
     for sp_type, long_avg in long_term_avgs.items():
         short_avg = short_term_avgs.get(sp_type, 0.0)
-        spike_pct = (short_avg - long_avg) / long_avg * 100 if long_avg > 0 else 0.0
+        spike_pct: float | None
+        if long_avg > 0:
+            spike_pct = (short_avg - long_avg) / long_avg * 100
+        else:
+            spike_pct = None if short_avg > 0 else 0.0
 
-        flagged = spike_pct >= threshold_percent
+        flagged = spike_pct is None or spike_pct >= threshold_percent
         results[sp_type] = {
             "flagged": flagged,
             "long_term_avg": long_avg,
             "short_term_avg": short_avg,
-            "change_percent": round(spike_pct, 2),
+            "change_percent": None if spike_pct is None else round(spike_pct, 2),
         }
 
         if flagged:
+            change = "no baseline usage" if spike_pct is None else f"+{spike_pct:.1f}%"
             logger.warning(
                 f"Usage spike detected for {sp_type}: "
                 f"${long_avg:.4f}/h (baseline) -> ${short_avg:.4f}/h (recent) "
-                f"(+{spike_pct:.1f}%, threshold: {threshold_percent}%)"
+                f"({change}, threshold: {threshold_percent}%)"
             )
 
     return results
@@ -154,17 +161,24 @@ def run_scheduling_spike_guard(
 
 def run_purchasing_spike_guard(
     analyzer: SpendingAnalyzer,
-    scheduling_avgs: dict[str, float],
+    scheduling_avgs: list[dict[str, float]],
     config: dict[str, Any],
-) -> dict[str, dict[str, Any]]:
+) -> list[dict[str, dict[str, Any]]]:
     """
     Run spike guard at purchase time: detect if usage dropped since scheduling.
 
     If the scheduler ran during a spike and usage has since normalized, the scheduled
     SP amounts would be oversized — block the purchase.
 
+    Args:
+        analyzer: Spending analyzer for the current averages
+        scheduling_avgs: One {sp_type: avg_hourly_total} per purchase intent. Intents can come
+            from different scheduler runs, so each has its own baseline.
+        config: Configuration dictionary
+
     Returns:
-        {sp_type: {flagged: bool, baseline_avg, current_avg, change_percent}}
+        One {sp_type: {flagged: bool, baseline_avg, current_avg, change_percent}} per intent,
+        in the same order
     """
     short_days = config["spike_guard_short_lookback_days"]
     threshold = config["spike_guard_threshold_percent"]
@@ -175,12 +189,9 @@ def run_purchasing_spike_guard(
     )
 
     current_avgs = fetch_averages(analyzer, short_days, config)
-    guard_results = check_usage_drop(scheduling_avgs, current_avgs, threshold)
+    guard_results = [check_usage_drop(avgs, current_avgs, threshold) for avgs in scheduling_avgs]
 
-    flagged_types = [t for t, r in guard_results.items() if r["flagged"]]
-    if flagged_types:
-        logger.warning(f"Usage dropped since scheduling for SP types: {flagged_types}")
-    else:
+    if not any(r["flagged"] for result in guard_results for r in result.values()):
         logger.info("No usage drop since scheduling")
 
     return guard_results

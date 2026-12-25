@@ -889,11 +889,13 @@ def render_spike_guard_warning_banner(
     rows = ""
     for sp_type in sorted(flagged):
         r = flagged[sp_type]
+        change = r["change_percent"]
+        spike = "New usage, no baseline" if change is None else f"+{change:.1f}%"
         rows += f"""                <tr>
                     <td>{sp_type.upper()}</td>
                     <td>${r["long_term_avg"]:.4f}/h</td>
                     <td>${r["short_term_avg"]:.4f}/h</td>
-                    <td style="color: #856404; font-weight: bold;">+{r["change_percent"]:.1f}%</td>
+                    <td style="color: #856404; font-weight: bold;">{spike}</td>
                 </tr>
 """
 

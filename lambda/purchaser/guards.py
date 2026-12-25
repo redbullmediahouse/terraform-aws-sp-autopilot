@@ -61,28 +61,47 @@ def apply_spike_guard(
     The scheduler stamps the 14-day average hourly spend into each message.
     Compare against the current 14-day average; a drop confirms the earlier
     spike was transient, so those purchases should be cancelled.
+
+    Each message is checked against its own baseline. Messages without one pass.
     """
-    first_body = json.loads(messages[0]["Body"])
-    scheduling_avgs = first_body.get("scheduling_avg_hourly_total")
-    if not scheduling_avgs:
-        logger.info("No scheduling_avg_hourly_total in message — skipping purchasing spike guard")
+    baselines = [_scheduling_baseline(msg) for msg in messages]
+    if not any(baselines):
+        logger.info("No message has a scheduling baseline — skipping purchasing spike guard")
         return messages
 
     from shared.spending_analyzer import SpendingAnalyzer
     from shared.usage_decline_check import run_purchasing_spike_guard
 
     analyzer = SpendingAnalyzer(clients["savingsplans"], clients["ce"])
-    guard_results = run_purchasing_spike_guard(analyzer, scheduling_avgs, config)
+    guard_results = run_purchasing_spike_guard(analyzer, baselines, config)
 
-    flagged_types = {t for t, r in guard_results.items() if r["flagged"]}
-    if not flagged_types:
+    processable, blocked, drops = [], [], []
+    for msg, result in zip(messages, guard_results, strict=True):
+        drop = next((r for r in result.values() if r["flagged"]), None)
+        if drop:
+            blocked.append(msg)
+            drops.append(drop)
+        else:
+            processable.append(msg)
+    if not blocked:
         return messages
 
-    processable, blocked = _partition_by_sp_type(messages, flagged_types)
     _consume_blocked(clients["sqs"], config["queue_url"], blocked)
-    logger.warning(f"Deleted {len(blocked)} blocked message(s) from queue: {flagged_types}")
-    _send_spike_guard_notification(clients["sns"], config, blocked, guard_results)
+    logger.warning(f"Deleted {len(blocked)} message(s) blocked by the spike guard")
+    _send_spike_guard_notification(clients["sns"], config, blocked, drops)
     return processable
+
+
+def _scheduling_baseline(message: dict[str, Any]) -> dict[str, float]:
+    """Scheduling-time average of the message's own SP type as {sp_key: avg}, {} if unknown."""
+    try:
+        intent = json.loads(message["Body"])
+        sp_key = constants.SP_FILTER_TO_KEY.get(intent["sp_type"], intent["sp_type"])
+        return {sp_key: float(intent["scheduling_avg_hourly_total"][sp_key])}
+    except (KeyError, TypeError, ValueError):
+        # Unreadable messages are reported when they are processed.
+        logger.info("Message without a usable scheduling baseline — not checked by spike guard")
+        return {}
 
 
 def _partition_by_sp_type(
@@ -152,10 +171,8 @@ def _send_spike_guard_notification(
     sns_client: SNSClient,
     config: dict[str, Any],
     blocked: list[dict[str, Any]],
-    guard_results: dict[str, dict[str, Any]],
+    drops: list[dict[str, Any]],
 ) -> None:
-    flagged_types = {json.loads(msg["Body"]).get("sp_type", "unknown") for msg in blocked}
-
     lines = [
         "⚠️  USAGE DROP SINCE SCHEDULING — Purchases Blocked",
         "=" * 60,
@@ -163,26 +180,19 @@ def _send_spike_guard_notification(
         f"{len(blocked)} purchase intent(s) were blocked and removed from the queue.",
         "Usage dropped between scheduling and purchase time, confirming the spike was temporary.",
         "",
-        "Drop Details:",
+        "Blocked Purchase Intents:",
         "-" * 50,
     ]
-    for sp_type in sorted(flagged_types):
-        result = guard_results.get(sp_type, {})
+    for i, (msg, drop) in enumerate(zip(blocked, drops, strict=True), 1):
+        body = json.loads(msg["Body"])
         lines.extend(
             [
-                f"  {sp_type.upper()} Savings Plan:",
-                f"    Scheduling-time avg: ${result.get('baseline_avg', 0):.4f}/hour",
-                f"    Current avg: ${result.get('current_avg', 0):.4f}/hour",
-                f"    Drop: -{result.get('change_percent', 0):.1f}%",
-                "",
+                f"  {i}. {body.get('sp_type', 'unknown')} — "
+                f"${float(body.get('commitment', 0)):.5f}/hour",
+                f"     Scheduling-time avg: ${drop['baseline_avg']:.4f}/hour",
+                f"     Current avg: ${drop['current_avg']:.4f}/hour",
+                f"     Drop: -{drop['change_percent']:.1f}%",
             ]
-        )
-    lines.extend(["Blocked Purchase Intents:", "-" * 50])
-    for i, msg in enumerate(blocked, 1):
-        body = json.loads(msg["Body"])
-        lines.append(
-            f"  {i}. {body.get('sp_type', 'unknown')} — "
-            f"${float(body.get('commitment', 0)):.5f}/hour"
         )
     lines.extend(
         [
