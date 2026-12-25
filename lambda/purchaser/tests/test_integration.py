@@ -1029,3 +1029,76 @@ def test_strategy_context_in_email(mock_env_vars, mock_clients):
     assert "Strategy: dynamic+gap_split" in email_body
     assert "Estimated Savings: 34.8%" in email_body
     assert "Coverage: 7.23% -> 100.00% (+92.77%)" in email_body
+
+
+def test_purchase_with_failed_delete_is_reported_as_successful(mock_clients):
+    """A queue error after the purchase becomes a warning, not a failed purchase."""
+    from purchase_execution import process_purchase_messages, send_summary_email
+
+    config = {"queue_url": "queue", "sns_topic_arn": "topic", "tags": {}}
+    mock_clients["savingsplans"].create_savings_plan.return_value = {"savingsPlanId": "sp-bought"}
+    mock_clients["sqs"].delete_message.side_effect = TimeoutError("SQS did not respond")
+
+    results = process_purchase_messages(
+        mock_clients,
+        config,
+        [{"Body": json.dumps(_purchase_intent()), "ReceiptHandle": "receipt"}],
+    )
+    send_summary_email(mock_clients["sns"], config, results, {})
+
+    assert (results["successful_count"], results["failed_count"]) == (1, 0)
+    assert mock_clients["savingsplans"].create_savings_plan.call_count == 1
+    assert mock_clients["sqs"].delete_message.call_count == 2
+    message = mock_clients["sns"].publish.call_args[1]["Message"]
+    assert "sp-bought" in message
+    assert "WARNING: Purchased, but the intent could not be removed from the queue" in message
+    assert "No failed purchases." in message
+
+
+def test_failed_delete_is_retried_once(mock_clients):
+    """No warning if the second delete attempt works."""
+    from purchase_execution import process_purchase_messages
+
+    mock_clients["savingsplans"].create_savings_plan.return_value = {"savingsPlanId": "sp-bought"}
+    mock_clients["sqs"].delete_message.side_effect = [TimeoutError("SQS did not respond"), {}]
+
+    results = process_purchase_messages(
+        mock_clients,
+        {"queue_url": "queue", "tags": {}},
+        [{"Body": json.dumps(_purchase_intent()), "ReceiptHandle": "receipt"}],
+    )
+
+    assert results["successful_count"] == 1
+    assert "warning" not in results["successful"][0]
+
+
+def test_unreadable_message_is_not_attributed_to_previous_intent(mock_clients):
+    """A failed message only carries its own intent, never the one processed before it."""
+    from purchase_execution import process_purchase_messages
+
+    mock_clients["savingsplans"].create_savings_plan.return_value = {"savingsPlanId": "sp-bought"}
+    error = ClientError({"Error": {"Code": "Throttling", "Message": "slow down"}}, "Any")
+
+    with patch("purchase_execution.json.loads", side_effect=[_purchase_intent(), error]):
+        results = process_purchase_messages(
+            mock_clients,
+            {"queue_url": "queue", "tags": {}},
+            [
+                {"Body": "first", "ReceiptHandle": "receipt-1"},
+                {"Body": "second", "ReceiptHandle": "receipt-2"},
+            ],
+        )
+
+    assert results["successful_count"] == 1
+    assert [failure["intent"] for failure in results["failed"]] == [{}]
+
+
+@pytest.mark.parametrize(
+    ("term_seconds", "expected"),
+    [(31536000, "1-year"), (94608000, "3-year"), (47304000, "1.5-year")],
+)
+def test_term_formatting(term_seconds, expected):
+    """Terms AWS sells are shown as whole years."""
+    from purchase_execution import _term_string
+
+    assert _term_string(term_seconds) == expected

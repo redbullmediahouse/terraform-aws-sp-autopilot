@@ -20,6 +20,11 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+DELETE_ATTEMPTS = 2
+
+# AWS Savings Plans terms are sold as exactly 365 or 1095 days.
+TERM_LABELS = {31536000: "1-year", 94608000: "3-year"}
+
 
 def process_purchase_messages(
     clients: dict[str, Any],
@@ -39,6 +44,7 @@ def process_purchase_messages(
     }
 
     for message in messages:
+        purchase_intent: dict[str, Any] = {}
         try:
             purchase_intent = json.loads(message["Body"])
 
@@ -54,26 +60,24 @@ def process_purchase_messages(
 
             sp_id = execute_purchase(clients["savingsplans"], config, purchase_intent)
             logger.info(f"Purchase successful: {sp_id}")
-            results["successful"].append({"intent": purchase_intent, "sp_id": sp_id})
+            purchase = {"intent": purchase_intent, "sp_id": sp_id}
+            results["successful"].append(purchase)
             results["successful_count"] += 1
 
-            QueueAdapter(sqs_client=clients["sqs"], queue_url=config["queue_url"]).delete_message(
-                message["ReceiptHandle"]
-            )
+            if not _delete_purchased_message(clients["sqs"], config["queue_url"], message):
+                purchase["warning"] = (
+                    "Purchased, but the intent could not be removed from the queue. "
+                    "Delete it before the next purchaser run."
+                )
 
         except ClientError as e:
             logger.error(f"Failed to process purchase: {e!s}")
-            results["failed"].append(
-                {
-                    "intent": purchase_intent if "purchase_intent" in locals() else {},
-                    "error": str(e),
-                }
-            )
+            results["failed"].append({"intent": purchase_intent, "error": str(e)})
             results["failed_count"] += 1
 
         except Exception as e:
             logger.error(f"Unexpected error processing message: {e!s}")
-            results["failed"].append({"error": str(e)})
+            results["failed"].append({"intent": purchase_intent, "error": str(e)})
             results["failed_count"] += 1
 
     logger.info(
@@ -81,6 +85,21 @@ def process_purchase_messages(
         f"Skipped: {results['skipped_count']}, Failed: {results['failed_count']}"
     )
     return results
+
+
+def _delete_purchased_message(sqs_client: Any, queue_url: str, message: dict[str, Any]) -> bool:
+    """Remove a purchased intent. A failure must not make the purchase look failed."""
+    queue_adapter = QueueAdapter(sqs_client=sqs_client, queue_url=queue_url)
+    for attempt in range(1, DELETE_ATTEMPTS + 1):
+        try:
+            queue_adapter.delete_message(message["ReceiptHandle"])
+            return True
+        except Exception as e:
+            logger.error(
+                f"Purchased, but deleting the message failed "
+                f"(attempt {attempt}/{DELETE_ATTEMPTS}): {e!s}"
+            )
+    return False
 
 
 def execute_purchase(
@@ -187,8 +206,7 @@ def send_summary_email(
 
 
 def _term_string(term_seconds: int) -> str:
-    term_years = term_seconds / (365.25 * 24 * 3600)
-    return f"{term_years:.0f}-year" if term_years == int(term_years) else f"{term_years:.1f}-year"
+    return TERM_LABELS.get(term_seconds) or f"{term_seconds / (365 * 24 * 3600):.1f}-year"
 
 
 def _sp_type_display(sp_type: str) -> str:
@@ -223,6 +241,9 @@ def _format_successful_purchase(i: int, purchase: dict[str, Any]) -> list[str]:
         result.append(
             f"   Coverage: {cov['current']:.2f}% -> {projected:.2f}% (+{cov['added']:.2f}%)"
         )
+
+    if purchase.get("warning"):
+        result.append(f"   WARNING: {purchase['warning']}")
 
     result.append("")
     return result

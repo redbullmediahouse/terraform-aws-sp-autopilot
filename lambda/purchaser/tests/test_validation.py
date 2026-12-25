@@ -139,6 +139,34 @@ def test_invalid_upfront_amount():
         validate_purchase_intent(purchase_intent)
 
 
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("commitment", "nan"),
+        ("commitment", float("inf")),
+        ("commitment", "-1"),
+        ("commitment", 0),
+        ("upfront_amount", "nan"),
+        ("upfront_amount", "-inf"),
+        ("upfront_amount", "-0.01"),
+    ],
+)
+def test_amount_out_of_range(field, value):
+    """Amounts that parse as a number but make no sense as a purchase are rejected."""
+    purchase_intent = {
+        "client_token": "test-token-123",
+        "offering": {"id": "offering-abc-456"},
+        "commitment": "10.50",
+        "sp_type": "ComputeSavingsPlans",
+        "term_seconds": 94608000,
+        "payment_option": "ALL_UPFRONT",
+        "upfront_amount": "0",
+        field: value,
+    }
+    with pytest.raises(ValueError, match=rf"{field}.*must be a finite"):
+        validate_purchase_intent(purchase_intent)
+
+
 def test_client_token_too_long():
     """Test that client_token exceeding maximum length raises ValueError."""
     purchase_intent = {
